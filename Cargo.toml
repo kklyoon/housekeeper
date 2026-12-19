@@ -1,6 +1,6 @@
 [package]
 name = "housekeeper"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "macOS 대용량 리프 디렉토리 초고속 탐색 및 안전 삭제 CLI/TUI/MCP 도구"
