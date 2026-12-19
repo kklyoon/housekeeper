@@ -34,7 +34,8 @@ fn strict_bundle_and_smart_modes_behave_correctly() {
     write_bytes(&root.join("plain_leaf/data.bin"), 4096);
     // macOS 번들 (.app) 내부에 하위 디렉토리 존재
     write_bytes(&root.join("MyApp.app/Contents/MacOS/binary"), 8192);
-    // node_modules 내부에 중첩 패키지 존재
+    // node_modules 내부에 중첩 패키지 존재 (재생성 가능 락파일 포함)
+    write_bytes(&root.join("proj/package-lock.json"), 16);
     write_bytes(&root.join("proj/node_modules/pkg/dist/index.js"), 16384);
     // .git 하위 디렉토리를 가진 프로젝트 루트는 리프가 아니어야 함
     write_bytes(&root.join("repo/.git/HEAD"), 128);

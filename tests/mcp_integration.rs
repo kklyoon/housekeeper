@@ -77,6 +77,7 @@ mod mcp_tests {
         let tmp = TempDir::new().unwrap();
         let nm = tmp.path().join("app/node_modules");
         fs::create_dir_all(&nm).unwrap();
+        fs::write(tmp.path().join("app/package-lock.json"), b"{}").unwrap();
         fs::write(nm.join("bundle.js"), vec![1u8; 8192]).unwrap();
 
         let mut client = McpClient::spawn(&[]);
@@ -219,5 +220,72 @@ mod mcp_tests {
             }),
         );
         assert_eq!(replay["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_rejects_toctou_replacement_and_protected_ancestors() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("ephemeral_cache");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.bin"), b"old").unwrap();
+
+        let mut client = McpClient::spawn(&["--allow-permanent"]);
+        let _ = client.request("initialize", json!({ "protocolVersion": "2024-11-05" }));
+
+        // 1. plan_delete 발급 후 대상 디렉토리를 새로 생성(inode 변경)
+        let plan = client.request(
+            "tools/call",
+            json!({
+                "name": "plan_delete",
+                "arguments": { "paths": [target], "method": "permanent" }
+            }),
+        );
+        let plan_id = plan["result"]["structuredContent"]["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            plan["result"]["structuredContent"]["approved_identities"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+        );
+
+        fs::remove_dir_all(&target).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("new.bin"), b"keep").unwrap();
+
+        // 2. execute_delete는 inode 불일치를 감지하고 거부해야 함
+        let exec = client.request(
+            "tools/call",
+            json!({
+                "name": "execute_delete",
+                "arguments": { "plan_id": plan_id, "confirm": true }
+            }),
+        );
+        assert_eq!(exec["result"]["isError"], false);
+        assert_eq!(exec["result"]["structuredContent"]["succeeded"], 0);
+        assert_eq!(exec["result"]["structuredContent"]["failed"], 1);
+        assert!(target.join("new.bin").exists());
+
+        // 3. $HOME의 상위 경로(/Users) 또는 홈 디렉토리는 무조건 거부
+        if let Ok(home) = std::env::var("HOME") {
+            let plan_home = client.request(
+                "tools/call",
+                json!({
+                    "name": "plan_delete",
+                    "arguments": { "paths": [home], "method": "permanent" }
+                }),
+            );
+            assert!(plan_home["result"]["structuredContent"]["plan_id"].is_null());
+            assert_eq!(
+                plan_home["result"]["structuredContent"]["rejected"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 }
