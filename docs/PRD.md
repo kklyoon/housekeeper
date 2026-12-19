@@ -1,6 +1,6 @@
 # Housekeeper 제품 기획서 (Product Requirements Document)
 
-* 문서 버전: 2.1 (Rust CLI/TUI + MCP 서버 통합본)
+* 문서 버전: 2.2 (PRD 검토 보안/정합성 보완본)
 * 작성일: 2026-12-19
 * 언어 및 툴체인: Rust (Edition 2024, `rustc 1.92.0+`)
 * 대상 플랫폼: macOS 14 (Sonoma) 이상, Apple Silicon (`aarch64-apple-darwin`) 전용
@@ -34,7 +34,7 @@ find . -type d -print0 \
 ### 1.2 핵심 가치 및 설계 방향
 
 * 기존 스크립트 대비 **수십\~수백 배 빠른 단일 패스 병렬 탐색(Single-Pass Parallel Traversal)** 구현
-* 기동 10 ms 미만, 단일 바이너리 3 MB 미만의 **초경량 Rust CLI/TUI** 제공
+* 기동 10 ms 미만, 단일 바이너리 3.5 MB 미만의 **초경량 Rust CLI/TUI** 제공
 * 터미널 안에서 탐색 결과를 즉시 확인하고 `Space` 선택 -> 확인 모달 -> 휴지통 이동/영구 삭제까지 단일 워크플로로 완결
 * 파이프(`|`) 또는 `--plain` 옵션 시 `findBigDir.sh`를 그대로 대체하는 스크립트 친화 출력 지원
 * 단일 바이너리 내 `housekeeper mcp` 서브커맨드를 내장하여 AI 에이전트(Antigravity, Claude Code, Cursor 등)가 동일한 초고속 스캔 엔진과 안전 삭제 정책을 재사용 가능하도록 설계
@@ -54,7 +54,16 @@ find . -type d -print0 \
 | 화면 갱신 및 안정성          | 15 Hz 쓰로틀링    | 키 입력은 즉시 반영, 패닉/`Ctrl+C` 시 터미널 상태 100% 복구                                   |
 | MCP 입출력 순수성          | `stdout` 전용   | `stdout`은 JSON-RPC 2.0 프레임 전용, 모든 진단 및 에러 로그는 `stderr`로만 분리 출력              |
 
-> 가정: 스캔 속도 목표는 일반 개발자 머신의 APFS 내장 SSD 기준이며, iCloud 드라이브 다운로드가 발생하지 않도록 `SF_DATALESS` 필터링을 전제로 한다.
+> 가정 및 측정 조건: 성능 목표는 Apple Silicon 내장 APFS SSD 기준이며 iCloud 다운로드를 방지하기 위해 `SF_DATALESS` 제외를 전제로 한다. 벤치마크는 장비 사양, 파일 트리(디렉토리/파일 수), 페이지 캐시 상태(Cold/Warm), 반복 횟수(중앙값)를 명시하며 TUI 기동 시간, MCP `initialize` 응답 시간, 스캔 시간을 각각 분리 측정한다.
+
+### 1.3 `findBigDir.sh` 호환 범위
+
+| 비교 항목 | `findBigDir.sh` (`du -sh`) | `housekeeper --mode strict --plain` |
+| :--- | :--- | :--- |
+| 리프 판별 기준 | 하위 디렉토리 0개인 말단 디렉토리 | 동일 (제외/타 볼륨 하위 디렉토리도 존재하면 비리프 판정) |
+| 용량 기준 및 단위 | Binary(1024), 디렉토리 자체 블록 포함 | SI(1000, `--binary-units` 선택), 일반 파일 할당 블록 합계 |
+| 하드 링크 중복 제거 | 없음 (`du` 호출별 중복 계상) | 전역 `(st_dev, st_ino)` 중복 제거 |
+| 기본 출력 개수 | 상위 100개 (`head -100`) | 기본 `--top 200` (`--top 100`으로 동일 설정 가능) |
 
 ***
 
@@ -62,7 +71,7 @@ find . -type d -print0 \
 
 ### 3.1 GUI 대신 Rust CLI/TUI를 선정한 이유
 
-* **기동 속도 및 메모리**: AppKit/SwiftUI 윈도우 초기화 비용이 없으므로 바이너리 크기 3 MB 미만, 콜드 스타트 10 ms 미만을 달성한다.
+* **기동 속도 및 메모리**: AppKit/SwiftUI 윈도우 초기화 비용이 없으므로 바이너리 크기 3.5 MB 미만, 콜드 스타트 10 ms 미만을 달성한다.
 * **TCC 권한 상속**: CLI 바이너리는 자신을 실행한 터미널(Terminal.app, iTerm2, Ghostty, Warp 등)의 `Full Disk Access(TCC)` 권한을 그대로 상속받는다. 따라서 `.app` 번들 재빌드마다 `CDHash`가 바뀌어 권한이 초기화되는 문제가 발생하지 않으며, 유료 Developer ID 인증서나 자체 서명 인증서 관리도 불필요하다.
 * **스크립트 호환성**: TTY가 아닐 때(파이프 연결 시) 자동으로 텍스트 출력으로 전환되어 `findBigDir.sh`의 직접 대체재(Drop-in Replacement)로 동작한다.
 
@@ -142,7 +151,7 @@ find . -type d -print0 \
 | `bundle`      | macOS 패키지/번들 디렉토리를 단일 원자적 리프(Atomic Leaf)로 취급            | `.app`, `.xcarchive`, `.xcodeproj`, `.framework`, `.photoslibrary`                    | 앱, 아카이브, 패키지 단위로 용량을 정리할 때       |
 | `smart` (기본값) | 알려진 캐시/빌드 산출물 경계를 가상 리프(Virtual Leaf)로 취급하여 하위 전체 용량을 합산 | `node_modules`, `DerivedData/<Project>`, `.gradle/caches`, `target`, `build`, `.venv` | 개발자 머신에서 실용적인 삭제 단위를 즉시 찾을 때     |
 
-> 참고: `bundle` 및 `smart` 모드에서 가상 리프로 지정된 디렉토리의 내부 서브트리는 추가 리프 후보를 생성하지 않고 집계 누적(Accumulation) 전용 모드로 단일 패스 스캔한다.
+> 참고: `bundle` 및 `smart` 모드에서 가상 리프로 지정된 디렉토리의 내부 서브트리는 추가 리프 후보를 생성하지 않고 집계 누적(Accumulation) 전용 모드로 단일 패스 스캔한다. 중첩된 가상 리프가 있으면 바깥쪽 가상 리프가 우선한다. 병렬 탐색 시 여러 리프에 걸친 하드 링크는 먼저 방문한 리프에만 용량이 귀속되므로 스캔마다 표시값이 달라질 수 있으며, 한쪽 리프만 삭제하면 실제 디스크 공간은 즉시 회수되지 않을 수 있다.
 
 ***
 
@@ -246,31 +255,45 @@ housekeeper mcp --allow-permanent --allow-protected
 | `a`                         | 현재 필터 결과 중 `SAFE` 등급 항목 전체 선택                       |
 | `u`                         | 모든 선택 해제                                            |
 | `/`                         | 실시간 경로 필터 입력 모드 진입 (`Esc`로 해제)                      |
-| `m`                         | 탐지 모드 순환 전환 (`smart` -> `bundle` -> `strict`) 및 재스캔 |
+| `m`                         | 탐지 모드 순환 전환 (`smart` -> `bundle` -> `strict`), 기존 선택 초기화 및 재스캔 |
 | `i` 또는 `Enter`              | 선택 항목 내부 상위 5\~10개 파일 인스펙터 토글(지연 로딩)                |
 | `o`                         | 현재 항목을 Finder에서 열기 (`open -R <path>`)               |
 | `d`                         | 선택 항목 휴지통 이동 확인 모달 표시 (기본 안전 삭제)                    |
 | `D`                         | 선택 항목 영구 삭제 확인 모달 표시 (강조 경고)                        |
-| `r`                         | 현재 경로 재스캔                                           |
-| `q` / `Esc` / `Ctrl+C`      | 터미널 상태 복구 후 안전 종료                                   |
+| `r`                         | 현재 경로 재스캔 (기존 선택 유지)                                |
+| `?` / `h`                   | 전체 키맵핑 도움말 팝업 열기/닫기                                |
+| `q` / `Ctrl+C`              | 터미널 상태 복구 후 안전 종료                                   |
+| `Esc`                       | 상태별 동작: 일반 종료 / 검색 초기화 및 복귀 / 도움말 닫기 / 삭제 모달 취소     |
 
 ***
 
 ## 8. 위험도 분류 및 안전 삭제 정책 (Risk Classification & Safe Deletion)
 
-### 8.1 3단계 규칙 엔진 (Rule Engine)
+### 8.1 3단계 규칙 엔진 (Rule Engine) 및 우선순위
+
+매칭 우선순위는 다음 순서를 엄격히 따른다 (`/Library`와 `~/Library`는 별도 구분).
+
+1. 절대 금지 경로(`/`, `$HOME`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, `/dev`, `/Library`, `/Applications`) 및 그 상위 디렉토리(`/Users` 등)
+2. 시스템 루트 하위 경로(`/System/*`, `/Library/*`, `/Applications/*` 등)
+3. 사용자 정의 Protected 규칙 (`custom_protected_rules`)
+4. 위치 무관 보호 이름(`.git`, `.ssh`, `.gnupg`) 및 전역 `.photoslibrary`
+5. 민감 홈 보호 경로(`.ssh`, `.gnupg`, `.config`, `.aws`, `.kube`, `~/Library/Keychains`, `~/Library/Application Support`, `~/Library/Mail`, `~/Library/Messages`)
+6. 모든 보호 경로(기본 + 사용자 정의)의 엄격한 상위 디렉토리(`~/Library` 등)
+7. 재생성 가능성이 확인된 프로젝트 산출물(`Cargo.toml` 기반 `target`, `Package.swift` 기반 `.build`, `build.gradle`/`pubspec.yaml`/`CMakeLists.txt` 기반 `build`, 락파일이 있는 `node_modules`, `__pycache__`, `.next`, `.turbo` 등)
+8. 일반 사용자 데이터 보호 경로(`~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Movies`)
+9. 사용자 정의 Safe 규칙 (`custom_safe_rules`) -> 기본 Safe -> 기본 Caution -> 미분류(Caution)
 
 | 등급                 | TUI 표기      | 대표 경로 패턴                                                                                                                                                                                                                                                                                                                                                  | 기본 정책                                             |
 | :----------------- | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------ |
-| **Safe (안전)**      | `SAFE` (녹색) | `~/Library/Caches/*`<br>`~/Library/Developer/Xcode/DerivedData/*`<br>`~/Library/Developer/Xcode/Archives/*`<br>`~/.gradle/caches/*`<br>`~/.npm/_cacache`<br>`~/.cache/*`<br>`**/node_modules` | `Space` 및 `a` 일괄 선택 허용                            |
-| **Caution (주의)**   | `WARN` (황색) | `~/Library/Android/sdk/*`<br>`~/.android/avd/*`<br>`~/Downloads/*`<br>규칙 미분류(Unclassified) 경로                                                                                                                                                                               | 개별 `Space` 수동 선택만 허용 (`a` 일괄 선택 제외)               |
-| **Protected (보호)** | `LOCK` (적색) | `/System`, `/Library`, `/Applications`<br>`~/Documents`<br>`~/.ssh`, `~/.gnupg`, `~/.git`, `~/.config`<br>`~/Library/Keychains`                                                                                                                                             | 기본 선택 잠금(`[-]` 표시). `--allow-protected` 없이는 선택 불가 |
+| **Safe (안전)**      | `SAFE` (녹색) | `~/Library/Caches/*`<br>`~/Library/Developer/Xcode/DerivedData/*`<br>`~/.gradle/caches/*`<br>`~/.npm/_cacache`<br>`~/.cache/*`<br>락파일이 있는 `node_modules`<br>매니페스트 기반 `target`/`.build`/`build` | `Space` 및 `a` 일괄 선택 허용                            |
+| **Caution (주의)**   | `WARN` (황색) | `~/Library/Developer/Xcode/Archives/*` (배포 기록/dSYM 포함)<br>락파일 없는 `node_modules`<br>`~/Library/Android/sdk/*`<br>`~/.android/avd/*`<br>`~/Downloads/*`<br>규칙 미분류(Unclassified) 경로 | 개별 `Space` 수동 선택만 허용 (`a` 일괄 선택 제외)               |
+| **Protected (보호)** | `LOCK` (적색) | `/System`, `/Library`, `/Applications`<br>`~/Library` 등 보호 상위 경로<br>`~/Documents`, `~/Pictures`, `.photoslibrary`<br>`~/.ssh`, `~/.gnupg`, `~/.git`, `~/.config`<br>`~/Library/Keychains`, `~/Library/Application Support` | 기본 선택 잠금(`[-]` 표시). 절대 금지 경로는 어떤 플래그로도 해제 불가 |
 
 ### 8.2 안전 삭제 및 터미널 복구 원칙
 
-1. **휴지통 이동 기본값**: `d` 키 실행 시 `trash` 크레이트의 macOS 네이티브 `NSFileManager` API로 휴지통에 이동하여 복구 가능성을 보장한다.
+1. **휴지통 이동 기본값(비폴백)**: `d` 키 실행 시 `trash` 크레이트의 macOS 네이티브 `NSFileManager` API로 휴지통에 이동한다. 휴지통 이동이 실패하더라도 영구 삭제로 자동 전환하지 않고 실패 사유를 그대로 보고한다.
 2. **영구 삭제 이중 차단**: 영구 삭제(`std::fs::remove_dir_all`)는 대문자 `D` 또는 `--permanent` 지정 시에만 열리며, 확인 모달에 `영구 삭제 (복구 불가)` 경고를 명시한다.
-3. **삭제 직전 정규화 검증**: 실행 직전 `realpath`로 실제 경로를 확인하고, 보호 경로 매칭 여부와 절대 금지 경로(`/`, `$HOME`, 현재 스캔 루트 자체) 여부를 재검증한다.
+3. **삭제 직전 정규화 및 TOCTOU 동일성 검증**: 사전 검증 시점에 `realpath`와 `(st_dev, st_ino)`를 기록하고, 실행 직전 심볼릭 링크 교체 여부, 부모 경로 변경 여부, `(st_dev, st_ino)` 일치 여부, 절대 금지/보호 상위 경로 여부를 재검증한다. 불일치 시 즉시 거부한다.
 4. **비동기 삭제 및 용량 델타 리포트**: 삭제는 전용 백그라운드 스레드에서 수행하여 진행률과 실패 사유(`EACCES`, 사용 중 파일 등)를 집계한다. 삭제 전후 볼륨 여유 공간(`statvfs`) 변화를 요약 표시하며, Time Machine 로컬 스냅샷이나 Purgeable 공간으로 인해 즉시 반영되지 않을 수 있음을 함께 안내한다.
 5. **터미널 상태 복구(Panic Hook & Signal Handler)**: 패닉이나 `SIGINT`/`SIGTERM` 수신 시에도 항상 `disable_raw_mode()` 및 `LeaveAlternateScreen`을 호출하여 터미널이 깨지지 않도록 보장한다.
 
@@ -299,12 +322,14 @@ housekeeper mcp --allow-permanent --allow-protected
 
 * `housekeeper://rules`: 현재 활성화된 `Safe` / `Caution` / `Protected` 및 `Smart Unit` 경계 규칙을 JSON 형식으로 반환하여 AI 에이전트가 삭제 판단 전에 정책을 조회할 수 있게 한다.
 
-### 9.3 AI 에이전트 안전장치 (Defense-in-Depth)
+### 9.3 AI 에이전트 안전장치 (Defense-in-Depth) 및 신뢰 경계
 
-1. **2단계 확인 강제(2-Phase Confirmation)**: AI 에이전트가 단 한 번의 호출로 파일을 지울 수 없도록 `plan_delete`(사전 검증 및 요약 반환) -> 호스트 에이전트에서의 사용자 확인 -> `execute_delete(plan_id, confirm: true)` 순서를 강제한다.
+* **신뢰 경계 분리**: `confirm: true` 파라미터 자체는 LLM이 채워 보낼 수 있으므로 서버가 실제 사용자 클릭 여부를 증명할 수 없다. 실제 사용자 승인 UI 제공 책임은 **MCP 호스트(IDE/CLI 에이전트)**에 있으며, **서버의 검증 범위**는 아래 4가지 기술적 제어로 한정된다.
+
+1. **2단계 확인 강제(2-Phase Confirmation)**: AI 에이전트가 단 한 번의 호출로 파일을 지울 수 없도록 `plan_delete`(사전 검증·식별자 캡처 및 요약 반환) -> 호스트 에이전트에서의 사용자 확인 -> `execute_delete(plan_id, confirm: true)` 순서를 강제한다.
 2. **서버 기동 플래그 하드 락(Hard Lock)**: LLM이 프롬프트 인젝션이나 오판으로 `method: "permanent"` 또는 `allow_protected: true`를 전달하더라도, 서버가 호스트 설정에서 `--allow-permanent` / `--allow-protected` 플래그로 기동되지 않았으면 해당 요청을 즉시 거부한다.
-3. **절대 금지 경로 우회 불가**: `/`, `$HOME`, `/System` 등 절대 금지 경로는 어떠한 기동 플래그로도 승인되지 않는다.
-4. **세션 한정 1회용 `PlanStore`**: 발급된 `plan_id`는 메모리 내 `PlanStore`에만 300초 동안 보관되며, `execute_delete` 호출 시 즉시 소진(Single-Use)되어 재전송(Replay)을 차단한다.
+3. **절대 금지 경로 및 보호 상위 경로 우회 불가**: `/`, `$HOME`, `/Users`, `/System` 등 절대 금지 경로와 그 상위 경로는 어떠한 기동 플래그로도 승인되지 않는다.
+4. **세션 한정 1회용 `PlanStore` 및 `(st_dev, st_ino)` 바인딩**: 발급된 `plan_id`는 메모리 내 `PlanStore`에만 300초 동안 보관되며 `execute_delete` 호출 시 즉시 소진(Single-Use)된다. 계획에 각 대상의 `(st_dev, st_ino)`를 바인딩하여 실행 전 심볼릭 링크 교체나 파일/디렉토리 변경이 감지되면 즉시 거부한다.
 
 ### 9.4 MCP 클라이언트 연동 예시 (`mcp_config.json`)
 
@@ -325,10 +350,11 @@ housekeeper mcp --allow-permanent --allow-protected
 
 ## 10. 권한 및 배포/릴리즈 전략 (Permissions & GitHub Release Strategy)
 
-### 10.1 TCC 권한 상속 이점
+### 10.1 TCC 권한 상속 및 호스트별 검증 절차
 
 * CLI 바이너리는 자신을 실행한 터미널 앱(MCP 모드에서는 호스트 IDE 또는 CLI 에이전트 프로세스)의 `Full Disk Access` 권한을 그대로 상속받아 별도 코드 서명이나 런타임 설정이 불필요하다.
-* `~/Library/Caches` 등 보호 영역에서 `EACCES`/`EPERM` 오류가 발생하면 크래시 없이 건너뛰고 헤더(또는 MCP 응답의 `skipped_dirs`)에 건수를 표시하며, 실행 호스트에 Full Disk Access를 부여하면 즉시 전체 접근이 가능하다.
+* 터미널과 MCP 호스트는 서로 다른 TCC 주체로 관리되므로, 각각 `~/Library/Mail` 또는 `~/Library/Caches` 스캔 시 `skipped_dirs` 건수를 확인해 권한 부여 여부를 개별 검증한다.
+* `EACCES`/`EPERM`(TCC 거부 또는 SIP 보호) 오류가 발생하면 크래시 없이 해당 디렉토리를 건너뛰고 헤더(또는 MCP 응답의 `skipped_dirs`)에 건수를 표시한다.
 
 ### 10.2 로컬 빌드 및 설치
 
@@ -495,13 +521,24 @@ pub enum DeleteMethod {
     Permanent,
 }
 
+/// 삭제 계획 발급 시점의 대상 동일성 식별 정보 (TOCTOU 방어용)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetIdentity {
+    /// 정규화된 절대 경로
+    pub path: PathBuf,
+    /// 디바이스 식별자(st_dev)
+    pub dev: u64,
+    /// inode 번호(st_ino)
+    pub ino: u64,
+}
+
 /// MCP plan_delete가 발급하고 execute_delete가 1회 소진하는 검증 완료 삭제 계획
 #[derive(Debug, Clone)]
 pub struct DeletePlan {
     /// 1회용 계획 식별자
     pub plan_id: String,
-    /// realpath 정규화 및 보호 규칙 검증을 통과한 삭제 대상 경로 목록
-    pub approved_paths: Vec<PathBuf>,
+    /// realpath 정규화, 보호 규칙 및 (st_dev, st_ino)가 바인딩된 삭제 대상 목록
+    pub approved_targets: Vec<TargetIdentity>,
     /// 바인딩된 삭제 방식 (실행 시 변경 불가)
     pub method: DeleteMethod,
     /// 예상 확보 용량 합계(바이트)

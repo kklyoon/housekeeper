@@ -159,12 +159,13 @@ housekeeper ~ --mode strict --plain --min-size 0 | head -20
 
 | 등급 | TUI 표기 | 대표 경로 | 기본 동작 |
 | :--- | :--- | :--- | :--- |
-| **Safe (안전)** | `SAFE` (녹색) | `~/Library/Caches`, `DerivedData`, `Archives`, `~/.gradle/caches`, `~/.npm/_cacache`, `~/.pnpm-store`, `~/.cargo/registry/cache`, `~/.pub-cache`, `~/.cache`, `node_modules`, `__pycache__`, `.next`, `.turbo`, 매니페스트 기반 `target`/`.build`/`build` | `Space` 및 `a` 일괄 선택 허용 |
-| **Caution (주의)** | `WARN` (황색) | `~/Library/Android/sdk`, `~/.android/avd`, `CoreSimulator/Devices`, `~/Downloads`, `~/Library/Containers`, 규칙 미분류 경로 | `Space` 개별 선택만 허용 (`a` 일괄 선택 제외) |
-| **Protected (보호)** | `LOCK` (적색) | `/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Movies`, `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.kube`, `~/Library/Keychains`, `~/Library/Application Support`, `~/Library/Mail`, `~/Library/Messages`, 모든 `.git` | 기본 선택 잠금(`[-]`). `--allow-protected` 필요 |
+| **Safe (안전)** | `SAFE` (녹색) | `~/Library/Caches`, `DerivedData`, `~/.gradle/caches`, `~/.npm/_cacache`, `~/.pnpm-store`, `~/.cargo/registry/cache`, `~/.pub-cache`, `~/.cache`, 락파일이 있는 `node_modules`, `__pycache__`, `.next`, `.turbo`, 매니페스트 기반 `target`/`.build`/`build` | `Space` 및 `a` 일괄 선택 허용 |
+| **Caution (주의)** | `WARN` (황색) | `~/Library/Developer/Xcode/Archives`(배포 기록/`dSYM` 포함), 락파일 없는 `node_modules`, `~/Library/Android/sdk`, `~/.android/avd`, `CoreSimulator/Devices`, `~/Downloads`, `~/Library/Containers`, 규칙 미분류 경로 | `Space` 개별 선택만 허용 (`a` 일괄 선택 제외) |
+| **Protected (보호)** | `LOCK` (적색) | `/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `~/Library` 등 보호 상위 경로, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Movies`, 모든 `.photoslibrary`, `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.kube`, `~/Library/Keychains`, `~/Library/Application Support`, `~/Library/Mail`, `~/Library/Messages`, 모든 `.git` | 기본 선택 잠금(`[-]`). `--allow-protected` 필요 |
 
-- `~/Documents/workspace` 하위에 프로젝트가 있더라도 일반 문서와 `.git`/`.ssh`는 `LOCK`으로 유지되며, `node_modules`나 `Cargo.toml` 기반 `target`(하위 디렉토리 포함)은 `SAFE`로 분류된다.
-- `/`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, `/dev`, `/Library`, `/Applications`, `$HOME` 및 현재 스캔 루트 자체는 어떤 옵션으로도 삭제할 수 없다.
+- `~/Documents/workspace` 하위에 프로젝트가 있더라도 일반 문서, `.git`/`.ssh`, `.photoslibrary`는 `LOCK`으로 유지되며, 락파일이 확인된 `node_modules`나 `Cargo.toml` 기반 `target`(하위 디렉토리 포함)은 `SAFE`로 분류된다. 단, `~/Library/Keychains`, `~/Library/Application Support` 등 민감 보호 경로는 항상 프로젝트 산출물 규칙보다 우선한다.
+- `/`, `/Users`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, `/dev`, `/Library`, `/Applications`, `$HOME` 및 현재 스캔 루트 자체는 어떤 옵션으로도 삭제할 수 없다.
+- 휴지통 이동 실패 시 영구 삭제로 자동 전환하지 않으며, MCP `plan_delete` -> `execute_delete` 사이에는 `(st_dev, st_ino)` 동일성과 심볼릭 링크 교체 여부를 재검증해 불일치 시 거부한다.
 
 ## CLI 옵션 레퍼런스 및 레시피
 
