@@ -9,7 +9,7 @@ class Housekeeper < Formula
   on_macos do
     on_arm do
       url "https://github.com/kklyoon/housekeeper/releases/download/v#{version}/housekeeper-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "PLACEHOLDER_UPDATED_BY_RELEASE_WORKFLOW"
+      sha256 "270511ae632c75c4f0b58b6dcb146801553fcac537b42e8cad006b50aba8a846"
     end
   end
 
