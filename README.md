@@ -21,7 +21,20 @@ macOS(Apple Silicon `arm64`)에서 디스크 공간을 차지하는 대용량 �
 
 ## 설치 방법
 
-### 1. 소스코드에서 로컬 설치 (권장)
+### 1. Homebrew로 설치 (권장)
+
+현재 저장소(`https://github.com/kklyoon/housekeeper`)가 단일 Homebrew Tap으로 동작한다.
+
+```bash
+# Tap 등록 및 설치
+brew tap kklyoon/housekeeper https://github.com/kklyoon/housekeeper.git
+brew install kklyoon/housekeeper/housekeeper
+
+# 이후 새 버전 배포 시 업데이트
+brew update && brew upgrade housekeeper
+```
+
+### 2. 소스코드에서 로컬 설치
 
 ```bash
 cd /Users/<user>/Documents/workspace/housekeeper
@@ -34,7 +47,7 @@ cargo install --path .
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-### 2. GitHub Releases 바이너리 설치
+### 3. GitHub Releases 바이너리 설치
 
 GitHub Releases에서 `housekeeper-vX.Y.Z-aarch64-apple-darwin.tar.gz`를 내려받은 뒤 아래 순서로 설치한다.
 
@@ -46,7 +59,7 @@ mkdir -p "$HOME/.local/bin"
 mv ./housekeeper "$HOME/.local/bin/housekeeper"
 ```
 
-### 3. MCP 기능을 제외한 최소 빌드 (선택)
+### 4. MCP 기능을 제외한 최소 빌드 (선택)
 
 ```bash
 cargo build --release --no-default-features
