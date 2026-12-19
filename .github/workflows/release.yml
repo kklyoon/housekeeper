@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Run release tests
+        run: cargo test --release --locked || cargo test --release
+
+      - name: Build aarch64-apple-darwin release binary
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Package artifact and checksum
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          PKG="housekeeper-${VERSION}-aarch64-apple-darwin"
+          mkdir -p "dist/${PKG}"
+          cp "target/aarch64-apple-darwin/release/housekeeper" "dist/${PKG}/"
+          cp README.md "dist/${PKG}/" 2>/dev/null || true
+          tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+          shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            housekeeper-*-aarch64-apple-darwin.tar.gz
+            housekeeper-*-aarch64-apple-darwin.tar.gz.sha256
