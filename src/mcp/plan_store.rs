@@ -1,6 +1,5 @@
-use crate::model::{DeleteMethod, DeletePlan};
+use crate::model::{DeleteMethod, DeletePlan, TargetIdentity};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 삭제 계획 유효 기간 (300초 = 5분)
@@ -26,10 +25,10 @@ impl PlanStore {
             .unwrap_or(0)
     }
 
-    /// 검증 완료된 경로 목록으로 1회용 plan_id 발급 및 저장
+    /// 검증 완료된 (st_dev, st_ino) 대상 목록으로 1회용 plan_id 발급 및 저장
     pub fn create_plan(
         &mut self,
-        approved_paths: Vec<PathBuf>,
+        approved_targets: Vec<TargetIdentity>,
         method: DeleteMethod,
         estimated_bytes: u64,
     ) -> DeletePlan {
@@ -40,7 +39,7 @@ impl PlanStore {
         let plan_id = format!("plan-{pid}-{now}-{}", self.seq);
         let plan = DeletePlan {
             plan_id: plan_id.clone(),
-            approved_paths,
+            approved_targets,
             method,
             estimated_bytes,
             expires_at_epoch_secs: now + PLAN_TTL_SECS,

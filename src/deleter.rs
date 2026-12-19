@@ -1,9 +1,10 @@
-use crate::model::{DeleteItemResult, DeleteMethod, DeleteReport, RiskLevel};
+use crate::model::{DeleteItemResult, DeleteMethod, DeleteReport, RiskLevel, TargetIdentity};
 use crate::rules::RuleEngine;
 use serde::Serialize;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// 삭제 거부 항목 및 사유
@@ -17,7 +18,41 @@ pub struct RejectedPath {
 #[derive(Debug, Clone)]
 pub struct ValidationResult {
     pub approved: Vec<PathBuf>,
+    pub approved_targets: Vec<TargetIdentity>,
     pub rejected: Vec<RejectedPath>,
+}
+
+/// 정규화된 경로의 (st_dev, st_ino) 식별 정보 기록 (심볼릭 링크 차단)
+pub fn capture_identity(canonical: &Path) -> Result<TargetIdentity, String> {
+    let meta = fs::symlink_metadata(canonical)
+        .map_err(|err| format!("대상 메타데이터 조회 실패: {err}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("심볼릭 링크는 삭제 대상으로 허용되지 않음".to_string());
+    }
+    Ok(TargetIdentity {
+        path: canonical.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// 삭제 직전 대상의 심볼릭 링크 교체 여부 및 (st_dev, st_ino) 동일성 재검증 (TOCTOU 완화)
+pub fn verify_target_unchanged(expected: &TargetIdentity) -> Result<(), String> {
+    let meta = fs::symlink_metadata(&expected.path)
+        .map_err(|err| format!("삭제 직전 대상 확인 실패: {err}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("삭제 직전 심볼릭 링크로 교체됨 (TOCTOU 차단)".to_string());
+    }
+    if meta.dev() != expected.dev || meta.ino() != expected.ino {
+        return Err("삭제 계획 발급 이후 대상이 변경됨 (dev/ino 불일치)".to_string());
+    }
+    // 부모 디렉토리가 심볼릭 링크로 교체되었는지 확인
+    let recanon = fs::canonicalize(&expected.path)
+        .map_err(|err| format!("삭제 직전 경로 정규화 실패: {err}"))?;
+    if recanon != expected.path {
+        return Err("삭제 직전 상위 경로가 변경됨 (TOCTOU 차단)".to_string());
+    }
+    Ok(())
 }
 
 /// 지정 경로가 위치한 볼륨의 현재 여유 공간(바이트)을 statvfs로 조회
@@ -37,7 +72,7 @@ pub fn volume_available_bytes(path: &Path) -> Option<u64> {
     Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
-/// 삭제 대상 경로 목록을 realpath 기준으로 정규화하고 안전 규칙에 따라 승인/거부 분류
+/// 삭제 대상 경로 목록을 realpath 기준으로 정규화하고 안전 규칙 및 (st_dev, st_ino) 검증
 pub fn validate_targets(
     paths: &[PathBuf],
     rules: &RuleEngine,
@@ -45,7 +80,7 @@ pub fn validate_targets(
     scan_root: Option<&Path>,
 ) -> ValidationResult {
     let canonical_root = scan_root.and_then(|r| fs::canonicalize(r).ok());
-    let mut approved = Vec::new();
+    let mut approved_targets = Vec::new();
     let mut rejected = Vec::new();
 
     for raw in paths {
@@ -61,7 +96,7 @@ pub fn validate_targets(
             }
         };
 
-        // 2. 절대 금지 경로 (/, $HOME, /System 등) 차단 — 어떤 플래그로도 우회 불가
+        // 2. 절대 금지 경로 (/, $HOME, /Users, /System 등) 차단 — 어떤 플래그로도 우회 불가
         if rules.is_absolute_forbidden(&canonical) {
             rejected.push(RejectedPath {
                 path: canonical,
@@ -81,7 +116,18 @@ pub fn validate_targets(
             continue;
         }
 
-        // 4. Protected(LOCK) 등급 경로 차단 (allow_protected 없을 때)
+        // 4. 보호 경로의 상위 디렉토리 (예: ~/Library) 삭제 차단
+        if !allow_protected
+            && let Some(reason) = rules.is_ancestor_of_protected(&canonical)
+        {
+            rejected.push(RejectedPath {
+                path: canonical,
+                reason: format!("보호(LOCK) 상위 경로 차단: {reason}"),
+            });
+            continue;
+        }
+
+        // 5. Protected(LOCK) 등급 경로 차단 (allow_protected 없을 때)
         let (risk, reason) = rules.classify(&canonical);
         if risk == RiskLevel::Protected && !allow_protected {
             rejected.push(RejectedPath {
@@ -94,29 +140,46 @@ pub fn validate_targets(
             continue;
         }
 
-        // 5. 중복 제거
-        if !approved.contains(&canonical) {
-            approved.push(canonical);
+        // 6. 대상 동일성(st_dev, st_ino) 캡처
+        let identity = match capture_identity(&canonical) {
+            Ok(id) => id,
+            Err(err) => {
+                rejected.push(RejectedPath {
+                    path: canonical,
+                    reason: err,
+                });
+                continue;
+            }
+        };
+
+        // 7. 중복 제거
+        if !approved_targets.iter().any(|t: &TargetIdentity| t.path == identity.path) {
+            approved_targets.push(identity);
         }
     }
 
     // 상위-하위 중첩 경로가 동시에 들어온 경우 상위 경로만 유지
-    approved.sort_by_key(|p| p.components().count());
-    let mut deduped: Vec<PathBuf> = Vec::with_capacity(approved.len());
-    for candidate in approved {
-        if deduped.iter().any(|parent| candidate.starts_with(parent)) {
+    approved_targets.sort_by_key(|t| t.path.components().count());
+    let mut deduped: Vec<TargetIdentity> = Vec::with_capacity(approved_targets.len());
+    for candidate in approved_targets {
+        if deduped
+            .iter()
+            .any(|parent| candidate.path.starts_with(&parent.path))
+        {
             continue;
         }
         deduped.push(candidate);
     }
 
+    let approved = deduped.iter().map(|t| t.path.clone()).collect();
     ValidationResult {
-        approved: deduped,
+        approved,
+        approved_targets: deduped,
         rejected,
     }
 }
 
-/// 검증된 경로 목록을 휴지통 이동(기본) 또는 영구 삭제 방식으로 안전하게 처리
+/// 경로 목록 기반 안전 삭제 실행 (TUI 및 일반 호출용)
 pub fn execute_delete(
     paths: &[PathBuf],
     method: DeleteMethod,
@@ -125,51 +188,129 @@ pub fn execute_delete(
     scan_root: Option<&Path>,
     dry_run: bool,
 ) -> DeleteReport {
-    // 실행 직전 반드시 정규화 및 금지/보호 규칙을 재검증
     let validation = validate_targets(paths, rules, allow_protected, scan_root);
-    let anchor = validation
-        .approved
-        .first()
-        .map(PathBuf::as_path)
-        .or(scan_root)
-        .unwrap_or_else(|| Path::new("/"));
-    let free_before = volume_available_bytes(anchor);
+    let mut report = execute_delete_with_identities(
+        &validation.approved_targets,
+        method,
+        rules,
+        allow_protected,
+        scan_root,
+        dry_run,
+    );
 
-    let mut items = Vec::with_capacity(validation.approved.len() + validation.rejected.len());
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-
-    // 거부된 항목 먼저 기록
+    // 사전 검증에서 거부된 항목을 리포트에 포함
     for rej in validation.rejected {
-        failed += 1;
-        items.push(DeleteItemResult {
+        report.failed += 1;
+        report.items.push(DeleteItemResult {
             path: rej.path,
             ok: false,
             message: Some(rej.reason),
         });
     }
+    report
+}
 
-    for target in &validation.approved {
+/// (st_dev, st_ino) 바인딩이 포함된 대상 목록 삭제 실행 (MCP 2단계 확인 및 TOCTOU 방어용)
+/// 휴지통 이동 실패 시 영구 삭제로 절대 자동 전환하지 않는다.
+pub fn execute_delete_with_identities(
+    targets: &[TargetIdentity],
+    method: DeleteMethod,
+    rules: &RuleEngine,
+    allow_protected: bool,
+    scan_root: Option<&Path>,
+    dry_run: bool,
+) -> DeleteReport {
+    let canonical_root = scan_root.and_then(|r| fs::canonicalize(r).ok());
+    let anchor = targets
+        .first()
+        .map(|t| t.path.as_path())
+        .or(scan_root)
+        .unwrap_or_else(|| Path::new("/"));
+    let free_before = volume_available_bytes(anchor);
+
+    let mut items = Vec::with_capacity(targets.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for expected in targets {
+        // 1. 실행 직전 TOCTOU 재검증 (심볼릭 링크 교체, dev/ino 불일치, 부모 경로 변경)
+        if let Err(err) = verify_target_unchanged(expected) {
+            failed += 1;
+            items.push(DeleteItemResult {
+                path: expected.path.clone(),
+                ok: false,
+                message: Some(err),
+            });
+            continue;
+        }
+
+        // 2. 절대 금지 / 스캔 루트 / 보호 상위 / 보호 규칙 재검증
+        if rules.is_absolute_forbidden(&expected.path) {
+            failed += 1;
+            items.push(DeleteItemResult {
+                path: expected.path.clone(),
+                ok: false,
+                message: Some("절대 삭제 금지 경로".to_string()),
+            });
+            continue;
+        }
+        if let Some(root) = &canonical_root
+            && &expected.path == root
+        {
+            failed += 1;
+            items.push(DeleteItemResult {
+                path: expected.path.clone(),
+                ok: false,
+                message: Some("스캔 루트 디렉토리 자체는 삭제할 수 없음".to_string()),
+            });
+            continue;
+        }
+        if !allow_protected
+            && let Some(reason) = rules.is_ancestor_of_protected(&expected.path)
+        {
+            failed += 1;
+            items.push(DeleteItemResult {
+                path: expected.path.clone(),
+                ok: false,
+                message: Some(format!("보호(LOCK) 상위 경로 차단: {reason}")),
+            });
+            continue;
+        }
+        let (risk, reason) = rules.classify(&expected.path);
+        if risk == RiskLevel::Protected && !allow_protected {
+            failed += 1;
+            items.push(DeleteItemResult {
+                path: expected.path.clone(),
+                ok: false,
+                message: Some(format!(
+                    "보호(LOCK) 경로 차단: {}",
+                    reason.unwrap_or_else(|| "중요 데이터".to_string())
+                )),
+            });
+            continue;
+        }
+
         if dry_run {
             succeeded += 1;
             items.push(DeleteItemResult {
-                path: target.clone(),
+                path: expected.path.clone(),
                 ok: true,
                 message: Some(format!("dry-run: {} 예정", method.as_str())),
             });
             continue;
         }
 
+        // 휴지통 이동 실패 시 영구 삭제로 자동 폴백하지 않고 그대로 오류 반환
         let res = match method {
-            DeleteMethod::Trash => move_to_trash(target),
-            DeleteMethod::Permanent => permanent_remove(target),
+            DeleteMethod::Trash => move_to_trash(&expected.path),
+            DeleteMethod::Permanent => permanent_remove(&expected.path),
         };
 
         match res {
             Ok(()) => {
                 succeeded += 1;
                 items.push(DeleteItemResult {
-                    path: target.clone(),
+                    path: expected.path.clone(),
                     ok: true,
                     message: None,
                 });
@@ -177,7 +318,7 @@ pub fn execute_delete(
             Err(err) => {
                 failed += 1;
                 items.push(DeleteItemResult {
-                    path: target.clone(),
+                    path: expected.path.clone(),
                     ok: false,
                     message: Some(err),
                 });

@@ -1,6 +1,6 @@
 use super::plan_store::PlanStore;
 use crate::config::AppConfig;
-use crate::deleter::{execute_delete, validate_targets};
+use crate::deleter::{execute_delete_with_identities, validate_targets};
 use crate::inspector::inspect_top_entries;
 use crate::model::{
     DeleteMethod, LeafMode, McpServerConfig, RiskLevel, ScanOptions, default_worker_count,
@@ -76,7 +76,7 @@ pub fn tools_list_value() -> Value {
             },
             {
                 "name": "execute_delete",
-                "description": "plan_delete로 발급받은 1회용 plan_id를 소진하여 삭제를 실행합니다. 반드시 사용자 확인 후 호출하세요.",
+                "description": "plan_delete로 발급받은 1회용 plan_id를 소진하여 삭제를 실행합니다. 실제 사용자 승인 확인 책임은 호스트 에이전트에 있으며, 서버는 plan_id 만료·재사용·기동 플래그·(st_dev, st_ino) 동일성을 검증합니다.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -360,12 +360,12 @@ fn tool_plan_delete(
         estimated_bytes = estimated_bytes.saturating_add(estimate_path_size(p));
     }
 
-    let plan_id = if validation.approved.is_empty() {
+    let plan_id = if validation.approved_targets.is_empty() {
         None
     } else {
         Some(
             plan_store
-                .create_plan(validation.approved.clone(), method, estimated_bytes)
+                .create_plan(validation.approved_targets.clone(), method, estimated_bytes)
                 .plan_id,
         )
     };
@@ -375,6 +375,7 @@ fn tool_plan_delete(
         "ttl_seconds": super::plan_store::PLAN_TTL_SECS,
         "method": method.as_str(),
         "approved": validation.approved,
+        "approved_identities": validation.approved_targets,
         "rejected": validation.rejected,
         "estimated_bytes": estimated_bytes
     }))
@@ -412,8 +413,8 @@ fn tool_execute_delete(
         app_cfg.custom_protected_rules.clone(),
     );
 
-    let report = execute_delete(
-        &plan.approved_paths,
+    let report = execute_delete_with_identities(
+        &plan.approved_targets,
         plan.method,
         &rules,
         server_cfg.allow_protected,

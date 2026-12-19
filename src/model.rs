@@ -171,13 +171,24 @@ pub struct McpServerConfig {
     pub allow_protected: bool,
 }
 
+/// 삭제 계획 발급 시점의 대상 동일성 식별 정보 (TOCTOU 방어용)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetIdentity {
+    /// 정규화된 절대 경로
+    pub path: PathBuf,
+    /// 디바이스 식별자(st_dev)
+    pub dev: u64,
+    /// inode 번호(st_ino)
+    pub ino: u64,
+}
+
 /// MCP plan_delete가 발급하고 execute_delete가 1회 소진하는 검증 완료 삭제 계획
 #[derive(Debug, Clone)]
 pub struct DeletePlan {
     /// 1회용 계획 식별자
     pub plan_id: String,
-    /// realpath 정규화 및 보호 규칙 검증을 통과한 삭제 대상 경로 목록
-    pub approved_paths: Vec<PathBuf>,
+    /// realpath 정규화, 보호 규칙 및 (st_dev, st_ino)가 바인딩된 삭제 대상 목록
+    pub approved_targets: Vec<TargetIdentity>,
     /// 바인딩된 삭제 방식 (실행 시 변경 불가)
     pub method: DeleteMethod,
     /// 예상 확보 용량 합계(바이트)
