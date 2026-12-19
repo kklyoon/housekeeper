@@ -84,8 +84,9 @@ impl RuleEngine {
                 .iter()
                 .map(|(p, _)| *p)
                 .collect(),
-            protected_home_prefixes: defaults::PROTECTED_HOME_PREFIXES
+            protected_home_prefixes: defaults::SENSITIVE_PROTECTED_HOME_PREFIXES
                 .iter()
+                .chain(defaults::USER_DATA_PROTECTED_HOME_PREFIXES.iter())
                 .map(|(p, _)| *p)
                 .collect(),
             absolute_forbidden_paths: defaults::ABSOLUTE_FORBIDDEN_PATHS.to_vec(),
@@ -95,21 +96,46 @@ impl RuleEngine {
         }
     }
 
-    /// 어떤 옵션으로도 삭제가 금지된 절대 경로인지 확인
+    /// 어떤 옵션으로도 삭제가 금지된 절대 경로(또는 그 상위 디렉토리)인지 확인
     pub fn is_absolute_forbidden(&self, path: &Path) -> bool {
         let path_str = path.to_string_lossy();
-        if defaults::ABSOLUTE_FORBIDDEN_PATHS
-            .iter()
-            .any(|p| path_str.as_ref() == *p)
-        {
-            return true;
+        for forbidden in defaults::ABSOLUTE_FORBIDDEN_PATHS {
+            let f_path = Path::new(forbidden);
+            if path_str.as_ref() == *forbidden || f_path.starts_with(path) {
+                return true;
+            }
         }
         if let Some(home) = &self.home_dir
-            && path == home
+            && (path == home || home.starts_with(path))
         {
             return true;
         }
         false
+    }
+
+    /// 지정 경로가 보호(Protected) 경로의 엄격한 상위 디렉토리인지 확인 (예: ~/Library)
+    pub fn is_ancestor_of_protected(&self, path: &Path) -> Option<String> {
+        if let Some(home) = &self.home_dir {
+            for (prefix, reason) in defaults::SENSITIVE_PROTECTED_HOME_PREFIXES
+                .iter()
+                .chain(defaults::USER_DATA_PROTECTED_HOME_PREFIXES.iter())
+            {
+                let full = home.join(prefix);
+                if path != full && full.starts_with(path) {
+                    return Some(format!("보호 경로({reason})의 상위 디렉토리"));
+                }
+            }
+        }
+        for pattern in &self.custom_protected_patterns {
+            if pattern.contains('*') {
+                continue;
+            }
+            let p_path = Path::new(pattern);
+            if p_path.is_absolute() && path != p_path && p_path.starts_with(path) {
+                return Some(format!("사용자 보호 규칙({pattern})의 상위 디렉토리"));
+            }
+        }
+        None
     }
 
     /// 스캔 자체를 건너뛰어야 하는 경로인지 판정
@@ -188,7 +214,12 @@ impl RuleEngine {
     }
 
     /// 경로의 삭제 위험도 등급 및 매칭 사유 판정
-    /// 우선순위: 절대 금지/Protected -> 사용자 Protected -> 사용자 Safe -> 기본 Safe -> 기본 Caution -> 미분류(Caution)
+    /// 우선순위:
+    /// 1) 절대 금지/상위 -> 2) 시스템(/System, /Library 등) -> 3) 사용자 Protected
+    /// 4) 전역 보호 이름(.git/.ssh/.gnupg) -> 5) 전역 .photoslibrary
+    /// 6) 민감 홈 보호 경로(Keychains/Application Support 등) -> 7) 보호 경로 상위 디렉토리
+    /// 8) 락파일/매니페스트 확인 프로젝트 산출물 -> 9) 일반 사용자 데이터 보호 경로(Documents 등)
+    /// 10) 사용자 Safe -> 11) 기본 Safe -> 12) 기본 Caution -> 13) 미분류(Caution)
     pub fn classify(&self, path: &Path) -> (RiskLevel, Option<String>) {
         let path_str = path.to_string_lossy();
         let file_name = path
@@ -196,12 +227,15 @@ impl RuleEngine {
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
 
-        // 1. 절대 금지 시스템 경로
+        // 1. 절대 금지 시스템/홈 경로 및 그 상위 경로 (/Users 등)
         if self.is_absolute_forbidden(path) {
-            return (RiskLevel::Protected, Some("절대 보호 시스템/홈 경로".to_string()));
+            return (
+                RiskLevel::Protected,
+                Some("절대 보호 시스템/홈 경로".to_string()),
+            );
         }
 
-        // 2. 시스템 루트 하위 직접 보호 영역
+        // 2. 시스템 루트 하위 직접 보호 영역 (/Library와 ~/Library는 별도 구분됨)
         if path_str.starts_with("/System/")
             || path_str.starts_with("/usr/")
             || path_str.starts_with("/bin/")
@@ -209,7 +243,10 @@ impl RuleEngine {
             || path_str.starts_with("/Library/")
             || path_str.starts_with("/Applications/")
         {
-            return (RiskLevel::Protected, Some("macOS 시스템/앱 영역".to_string()));
+            return (
+                RiskLevel::Protected,
+                Some("macOS 시스템/앱 영역".to_string()),
+            );
         }
 
         // 3. 사용자 정의 Protected 규칙
@@ -222,7 +259,7 @@ impl RuleEngine {
             }
         }
 
-        // 4. 위치 무관 Protected 디렉토리 이름 (.git, .ssh 등)
+        // 4. 위치 무관 Protected 디렉토리 이름 (.git, .ssh, .gnupg)
         if has_component_name(path, defaults::PROTECTED_DIR_NAMES) {
             for (dir_name, reason) in defaults::PROTECTED_DIR_NAMES {
                 if path
@@ -234,29 +271,57 @@ impl RuleEngine {
             }
         }
 
-        // 5. 알려진 프로젝트 빌드/의존성 산출물은 ~/Documents/workspace 하위에서도 Safe로 분류
-        // (단, 위의 절대 금지/시스템/사용자 보호/.git·.ssh 규칙이 항상 최우선)
-        if let Some(reason) = match_safe_project_artifact(path, &file_name) {
-            return (RiskLevel::Safe, Some(reason));
+        // 5. macOS 사진 라이브러리(.photoslibrary)는 위치 무관하게 보호
+        if path.components().any(|c| {
+            matches!(c, Component::Normal(os) if os.to_string_lossy().to_ascii_lowercase().ends_with(".photoslibrary"))
+        }) {
+            return (
+                RiskLevel::Protected,
+                Some("macOS 사진 라이브러리".to_string()),
+            );
         }
 
-        // 6. 홈 상대 Protected 접두사 (~/Documents, ~/Desktop, Keychains 등)
+        // 6. 민감 보호 홈 접두사 (Keychains, Application Support, Mail, Messages 등)
+        // 프로젝트 산출물 규칙(node_modules 등)보다 항상 우선
         if let Some(rel) = self.relative_to_home(path) {
-            for (prefix, reason) in defaults::PROTECTED_HOME_PREFIXES {
+            for (prefix, reason) in defaults::SENSITIVE_PROTECTED_HOME_PREFIXES {
                 if rel == Path::new(prefix) || rel.starts_with(prefix) {
                     return (RiskLevel::Protected, Some((*reason).to_string()));
                 }
             }
         }
 
-        // 7. 사용자 정의 Safe 규칙
-        for pattern in &self.custom_safe_patterns {
-            if matches_user_pattern(pattern, &path_str, &file_name) {
-                return (RiskLevel::Safe, Some(format!("사용자 안전 규칙: {pattern}")));
+        // 7. 보호 경로의 상위 디렉토리 (예: ~/Library)
+        if let Some(reason) = self.is_ancestor_of_protected(path) {
+            return (RiskLevel::Protected, Some(reason));
+        }
+
+        // 8. 알려진 프로젝트 빌드/의존성 산출물은 ~/Documents/workspace 하위에서도 Safe로 분류
+        // (단, 위의 모든 보호 규칙이 우선하며 node_modules는 락파일 존재 시에만 Safe)
+        if let Some(reason) = match_safe_project_artifact(path, &file_name) {
+            return (RiskLevel::Safe, Some(reason));
+        }
+
+        // 9. 일반 사용자 데이터 보호 홈 접두사 (~/Documents, ~/Desktop 등)
+        if let Some(rel) = self.relative_to_home(path) {
+            for (prefix, reason) in defaults::USER_DATA_PROTECTED_HOME_PREFIXES {
+                if rel == Path::new(prefix) || rel.starts_with(prefix) {
+                    return (RiskLevel::Protected, Some((*reason).to_string()));
+                }
             }
         }
 
-        // 8. 홈 상대 Safe 접두사
+        // 10. 사용자 정의 Safe 규칙
+        for pattern in &self.custom_safe_patterns {
+            if matches_user_pattern(pattern, &path_str, &file_name) {
+                return (
+                    RiskLevel::Safe,
+                    Some(format!("사용자 안전 규칙: {pattern}")),
+                );
+            }
+        }
+
+        // 11. 홈 상대 Safe 접두사
         if let Some(rel) = self.relative_to_home(path) {
             for (prefix, reason) in defaults::SAFE_HOME_PREFIXES {
                 if rel == Path::new(prefix) || rel.starts_with(prefix) {
@@ -265,7 +330,7 @@ impl RuleEngine {
             }
         }
 
-        // 9. 홈 상대 Caution 접두사
+        // 12. 홈 상대 Caution 접두사
         if let Some(rel) = self.relative_to_home(path) {
             for (prefix, reason) in defaults::CAUTION_HOME_PREFIXES {
                 if rel == Path::new(prefix) || rel.starts_with(prefix) {
@@ -274,7 +339,7 @@ impl RuleEngine {
             }
         }
 
-        // 10. 규칙 미분류 경로는 안전을 위해 Caution으로 분류
+        // 13. 규칙 미분류 경로는 안전을 위해 Caution으로 분류
         (RiskLevel::Caution, None)
     }
 
@@ -287,7 +352,7 @@ impl RuleEngine {
 
 /// 프로젝트 빌드 산출물 또는 캐시 디렉토리(및 그 하위 경로)인지 확인
 fn match_safe_project_artifact(path: &Path, file_name: &str) -> Option<String> {
-    // 1. 현재 디렉토리 또는 상위 경로가 잘 알려진 의존성/캐시 이름인 경우
+    // 1. 현재 디렉토리 또는 상위 경로가 잘 알려진 캐시/산출물 이름인 경우
     for (dir_name, reason) in defaults::SAFE_DIR_NAMES {
         if file_name == *dir_name
             || path
@@ -298,7 +363,7 @@ fn match_safe_project_artifact(path: &Path, file_name: &str) -> Option<String> {
         }
     }
 
-    // 2. 현재 디렉토리 또는 상위 경로가 매니페스트 파일을 동반한 빌드 디렉토리인 경우
+    // 2. 현재 디렉토리 또는 상위 경로가 락파일/매니페스트 파일을 동반한 산출물 디렉토리인 경우
     for ancestor in path.ancestors() {
         let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -306,6 +371,9 @@ fn match_safe_project_artifact(path: &Path, file_name: &str) -> Option<String> {
         let Some(parent) = ancestor.parent() else {
             continue;
         };
+        if name == "node_modules" && has_js_lockfile(parent) {
+            return Some("의존성 디렉토리 (락파일 기반 재생성 가능)".to_string());
+        }
         if name == "target" && parent.join("Cargo.toml").is_file() {
             return Some("Rust Cargo 빌드 산출물".to_string());
         }
@@ -323,6 +391,13 @@ fn match_safe_project_artifact(path: &Path, file_name: &str) -> Option<String> {
     }
 
     None
+}
+
+/// node_modules의 부모 디렉토리에 재생성 가능한 락파일이 존재하는지 확인
+fn has_js_lockfile(project_dir: &Path) -> bool {
+    defaults::JS_LOCKFILES
+        .iter()
+        .any(|name| project_dir.join(name).is_file())
 }
 
 /// 경로 구성 요소 중 특정 디렉토리 이름 포함 여부 확인
@@ -409,14 +484,25 @@ mod tests {
     fn classifies_protected_and_safe_paths() {
         let engine = RuleEngine::default();
         assert_eq!(engine.classify(Path::new("/")).0, RiskLevel::Protected);
-        assert_eq!(engine.classify(Path::new("/System/Library")).0, RiskLevel::Protected);
+        assert_eq!(
+            engine.classify(Path::new("/System/Library")).0,
+            RiskLevel::Protected
+        );
         assert_eq!(
             engine.classify(Path::new("/tmp/project/.git/objects")).0,
             RiskLevel::Protected
         );
+        // .photoslibrary는 위치 무관하게 Protected
         assert_eq!(
-            engine.classify(Path::new("/tmp/project/node_modules")).0,
-            RiskLevel::Safe
+            engine
+                .classify(Path::new("/tmp/backup/Photos Library.photoslibrary"))
+                .0,
+            RiskLevel::Protected
+        );
+        // 락파일이 없는 node_modules는 Caution
+        assert_eq!(
+            engine.classify(Path::new("/tmp/no_lock/node_modules")).0,
+            RiskLevel::Caution
         );
         assert_eq!(
             engine.classify(Path::new("/tmp/unclassified_dir")).0,
@@ -453,38 +539,65 @@ mod tests {
             engine.classify(Path::new("/tmp/my_cache/keep")).0,
             RiskLevel::Protected
         );
+        // 사용자 보호 경로의 상위 디렉토리도 Protected
+        assert!(
+            engine
+                .is_ancestor_of_protected(Path::new("/tmp/my_cache"))
+                .is_some()
+        );
     }
 
     #[test]
-    fn project_artifacts_inside_documents_are_safe_while_docs_stay_protected() {
+    fn project_artifacts_respect_sensitive_paths_and_lockfiles() {
         let engine = RuleEngine::default();
         if let Some(home) = engine.home_dir() {
-            // 실제 사용자 문서는 보호 유지
+            // 실제 사용자 문서 및 보호 상위 경로는 보호 유지
             assert_eq!(
                 engine.classify(&home.join("Documents/notes")).0,
                 RiskLevel::Protected
             );
-            // Documents/workspace 하위의 node_modules 및 .git은 각각 Safe / Protected
             assert_eq!(
-                engine.classify(&home.join("Documents/workspace/app/node_modules")).0,
-                RiskLevel::Safe
+                engine.classify(&home.join("Library")).0,
+                RiskLevel::Protected
             );
             assert_eq!(
-                engine.classify(&home.join("Documents/workspace/app/node_modules/pkg/dist")).0,
-                RiskLevel::Safe
+                engine.classify(&home.join("Library/Keychains/node_modules")).0,
+                RiskLevel::Protected
             );
+            // Xcode/Archives는 배포 기록 보호를 위해 Caution으로 분류
             assert_eq!(
-                engine.classify(&home.join("Documents/workspace/app/.git/objects")).0,
+                engine
+                    .classify(&home.join("Library/Developer/Xcode/Archives/app.xcarchive"))
+                    .0,
+                RiskLevel::Caution
+            );
+            // /Users는 $HOME의 상위 경로이므로 절대 금지
+            if let Some(users_dir) = home.parent() {
+                assert!(engine.is_absolute_forbidden(users_dir));
+            }
+            assert_eq!(
+                engine
+                    .classify(&home.join("Documents/workspace/app/.git/objects"))
+                    .0,
                 RiskLevel::Protected
             );
         }
 
-        // 임시 Cargo 프로젝트 내부 target/debug/out은 strict 모드에서도 Safe
+        // 임시 Cargo 프로젝트 내부 target/debug/out 및 락파일이 있는 node_modules는 Safe
         let tmp = std::env::temp_dir().join(format!("hk_rule_test_{}", std::process::id()));
-        let nested = tmp.join("target/debug/out");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(tmp.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
-        assert_eq!(engine.classify(&nested).0, RiskLevel::Safe);
+        let nested_cargo = tmp.join("rust/target/debug/out");
+        let nm_with_lock = tmp.join("js_locked/node_modules/pkg/dist");
+        let nm_without_lock = tmp.join("js_unlocked/node_modules");
+        std::fs::create_dir_all(&nested_cargo).unwrap();
+        std::fs::create_dir_all(&nm_with_lock).unwrap();
+        std::fs::create_dir_all(&nm_without_lock).unwrap();
+        std::fs::write(tmp.join("rust/Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(tmp.join("js_locked/package-lock.json"), b"{}").unwrap();
+
+        assert_eq!(engine.classify(&nested_cargo).0, RiskLevel::Safe);
+        assert_eq!(engine.classify(&nm_with_lock).0, RiskLevel::Safe);
+        assert_eq!(engine.classify(&nm_without_lock).0, RiskLevel::Caution);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -59,13 +59,8 @@ pub const ABSOLUTE_FORBIDDEN_PATHS: &[&str] = &[
     "/Applications",
 ];
 
-/// Protected 등급 홈 상대 경로 접두사
-pub const PROTECTED_HOME_PREFIXES: &[(&str, &str)] = &[
-    ("Documents", "사용자 문서 폴더"),
-    ("Desktop", "데스크탑 폴더"),
-    ("Pictures", "사진 라이브러리 영역"),
-    ("Music", "음악 폴더"),
-    ("Movies", "동영상 폴더"),
+/// 민감 보호 등급 홈 상대 경로 접두사 (프로젝트 빌드/의존성 규칙보다 항상 우선)
+pub const SENSITIVE_PROTECTED_HOME_PREFIXES: &[(&str, &str)] = &[
     (".ssh", "SSH 인증 키 디렉토리"),
     (".gnupg", "GPG 키 디렉토리"),
     (".config", "환경 설정 디렉토리"),
@@ -77,11 +72,21 @@ pub const PROTECTED_HOME_PREFIXES: &[(&str, &str)] = &[
     ("Library/Messages", "메시지 데이터"),
 ];
 
-/// Safe 등급 홈 상대 경로 접두사 (하위 항목이 재생성 가능한 캐시/산출물)
+/// 일반 사용자 데이터 보호 등급 홈 상대 경로 접두사
+/// (~/Documents/workspace 내 매니페스트/락파일이 확인된 빌드 산출물만 예외적으로 Safe 허용)
+pub const USER_DATA_PROTECTED_HOME_PREFIXES: &[(&str, &str)] = &[
+    ("Documents", "사용자 문서 폴더"),
+    ("Desktop", "데스크탑 폴더"),
+    ("Pictures", "사진 라이브러리 영역"),
+    ("Music", "음악 폴더"),
+    ("Movies", "동영상 폴더"),
+];
+
+/// Safe 등급 홈 상대 경로 접두사 (재생성 가능성이 확인된 캐시/임시 산출물)
+/// 참고: Xcode/Archives는 배포 기록 및 dSYM을 포함하므로 Caution으로 분류
 pub const SAFE_HOME_PREFIXES: &[(&str, &str)] = &[
     ("Library/Caches", "macOS 앱 캐시"),
     ("Library/Developer/Xcode/DerivedData", "Xcode DerivedData"),
-    ("Library/Developer/Xcode/Archives", "Xcode Archives"),
     ("Library/Developer/Xcode/iOS DeviceSupport", "Xcode DeviceSupport"),
     ("Library/Developer/CoreSimulator/Caches", "CoreSimulator 캐시"),
     ("Library/Logs", "사용자 앱 로그"),
@@ -95,8 +100,9 @@ pub const SAFE_HOME_PREFIXES: &[(&str, &str)] = &[
     (".Trash", "휴지통"),
 ];
 
-/// Caution 등급 홈 상대 경로 접두사 (재다운로드 비용 또는 확인 필요)
+/// Caution 등급 홈 상대 경로 접두사 (재다운로드 비용 또는 배포 기록 확인 필요)
 pub const CAUTION_HOME_PREFIXES: &[(&str, &str)] = &[
+    ("Library/Developer/Xcode/Archives", "Xcode Archives (배포 기록/dSYM 포함)"),
     ("Library/Android/sdk", "Android SDK (구버전 확인 필요)"),
     (".android/avd", "Android 에뮬레이터 이미지"),
     ("Library/Developer/CoreSimulator/Devices", "시뮬레이터 디바이스"),
@@ -104,9 +110,9 @@ pub const CAUTION_HOME_PREFIXES: &[(&str, &str)] = &[
     ("Library/Containers", "앱 컨테이너 데이터"),
 ];
 
-/// Safe 등급으로 분류할 디렉토리 이름 (프로젝트 위치 무관)
+/// 위치 무관 Safe 등급 캐시/빌드 산출물 이름
+/// 참고: node_modules는 형제 락파일 존재 여부를 별도로 검증하여 Safe/Caution 결정
 pub const SAFE_DIR_NAMES: &[(&str, &str)] = &[
-    ("node_modules", "npm/yarn/pnpm 의존성"),
     ("__pycache__", "Python 바이트코드 캐시"),
     (".pytest_cache", "pytest 캐시"),
     (".mypy_cache", "mypy 캐시"),
@@ -115,6 +121,16 @@ pub const SAFE_DIR_NAMES: &[(&str, &str)] = &[
     (".turbo", "Turborepo 캐시"),
     ("_cacache", "npm 콘텐츠 캐시"),
     (".parcel-cache", "Parcel 빌드 캐시"),
+];
+
+/// node_modules 재생성 가능 여부 판단용 JS 패키지 매니저 락파일 목록
+pub const JS_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "npm-shrinkwrap.json",
 ];
 
 /// Protected 등급으로 분류할 디렉토리 이름 (프로젝트 위치 무관)
