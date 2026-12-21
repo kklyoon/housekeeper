@@ -36,8 +36,17 @@ find . -type d -print0 \
 * 기존 스크립트 대비 **수십\~수백 배 빠른 단일 패스 병렬 탐색(Single-Pass Parallel Traversal)** 구현
 * 기동 10 ms 미만, 단일 바이너리 3.5 MB 미만의 **초경량 Rust CLI/TUI** 제공
 * 터미널 안에서 탐색 결과를 즉시 확인하고 `Space` 선택 -> 확인 모달 -> 휴지통 이동/영구 삭제까지 단일 워크플로로 완결
-* 파이프(`|`) 또는 `--plain` 옵션 시 `findBigDir.sh`를 그대로 대체하는 스크립트 친화 출력 지원
+* 파이프(`|`) 또는 `--plain` 옵션으로 스크립트에서 사용할 수 있는 텍스트 출력 제공. `findBigDir.sh`와의 차이는 §1.3에 정의한다.
 * 단일 바이너리 내 `housekeeper mcp` 서브커맨드를 내장하여 AI 에이전트(Antigravity, Claude Code, Cursor 등)가 동일한 초고속 스캔 엔진과 안전 삭제 정책을 재사용 가능하도록 설계
+
+### 1.3 `findBigDir.sh` 호환 범위
+
+| 비교 항목 | `findBigDir.sh` (`du -sh`) | `housekeeper --mode strict --plain` |
+| :--- | :--- | :--- |
+| 리프 판별 기준 | 하위 디렉토리 0개인 말단 디렉토리 | 동일 (제외/타 볼륨 하위 디렉토리도 존재하면 비리프 판정) |
+| 용량 기준 및 단위 | Binary(1024), 디렉토리 자체 블록 포함 | SI(1000, `--binary-units` 선택), 일반 파일 할당 블록 합계 |
+| 하드 링크 중복 제거 | 없음 (`du` 호출별 중복 계상) | 전역 `(st_dev, st_ino)` 중복 제거 |
+| 기본 출력 개수 | 상위 100개 (`head -100`) | 기본 `--top 200` (`--top 100`으로 동일 설정 가능) |
 
 ***
 
@@ -56,14 +65,6 @@ find . -type d -print0 \
 
 > 가정 및 측정 조건: 성능 목표는 Apple Silicon 내장 APFS SSD 기준이며 iCloud 다운로드를 방지하기 위해 `SF_DATALESS` 제외를 전제로 한다. 벤치마크는 장비 사양, 파일 트리(디렉토리/파일 수), 페이지 캐시 상태(Cold/Warm), 반복 횟수(중앙값)를 명시하며 TUI 기동 시간, MCP `initialize` 응답 시간, 스캔 시간을 각각 분리 측정한다.
 
-### 1.3 `findBigDir.sh` 호환 범위
-
-| 비교 항목 | `findBigDir.sh` (`du -sh`) | `housekeeper --mode strict --plain` |
-| :--- | :--- | :--- |
-| 리프 판별 기준 | 하위 디렉토리 0개인 말단 디렉토리 | 동일 (제외/타 볼륨 하위 디렉토리도 존재하면 비리프 판정) |
-| 용량 기준 및 단위 | Binary(1024), 디렉토리 자체 블록 포함 | SI(1000, `--binary-units` 선택), 일반 파일 할당 블록 합계 |
-| 하드 링크 중복 제거 | 없음 (`du` 호출별 중복 계상) | 전역 `(st_dev, st_ino)` 중복 제거 |
-| 기본 출력 개수 | 상위 100개 (`head -100`) | 기본 `--top 200` (`--top 100`으로 동일 설정 가능) |
 
 ***
 
@@ -72,8 +73,8 @@ find . -type d -print0 \
 ### 3.1 GUI 대신 Rust CLI/TUI를 선정한 이유
 
 * **기동 속도 및 메모리**: AppKit/SwiftUI 윈도우 초기화 비용이 없으므로 바이너리 크기 3.5 MB 미만, 콜드 스타트 10 ms 미만을 달성한다.
-* **TCC 권한 상속**: CLI 바이너리는 자신을 실행한 터미널(Terminal.app, iTerm2, Ghostty, Warp 등)의 `Full Disk Access(TCC)` 권한을 그대로 상속받는다. 따라서 `.app` 번들 재빌드마다 `CDHash`가 바뀌어 권한이 초기화되는 문제가 발생하지 않으며, 유료 Developer ID 인증서나 자체 서명 인증서 관리도 불필요하다.
-* **스크립트 호환성**: TTY가 아닐 때(파이프 연결 시) 자동으로 텍스트 출력으로 전환되어 `findBigDir.sh`의 직접 대체재(Drop-in Replacement)로 동작한다.
+* **macOS 접근 권한**: 보호 영역에 대한 접근은 macOS가 권한을 적용하는 앱 또는 프로세스와 실행 환경에 따라 달라진다. 호스트별 확인 절차는 §10.1에 정의한다.
+* **스크립트 호환성**: TTY가 아닐 때(파이프 연결 시) 자동으로 텍스트 출력으로 전환되어 셸 파이프에서 사용할 수 있다.
 
 ### 3.2 최소 의존성 크레이트(Crate) 선정
 
@@ -132,7 +133,7 @@ find . -type d -print0 \
 ### 4.5 APFS 및 macOS 정확성 규칙
 
 1. **할당 크기 기준**: APFS 희소 파일(Sparse File) 및 블록 정렬을 반영하기 위해 `ATTR_FILE_ALLOCSIZE`를 기본 용량 기준으로 사용한다.
-2. **iCloud Dataless 파일 처리**: `ATTR_CMN_FLAGS`에 `SF_DATALESS`가 설정된 항목은 `open()`이나 내용 읽기를 수행하지 않아 원격 다운로드를 차단하고, 로컬 디스크 점유량 합계에서 제외하되 건수만 별도 기록한다.
+2. **iCloud Dataless 항목 처리**: 메타데이터에 `SF_DATALESS`가 표시된 파일은 열지 않고 용량 합계에서 제외하며 `dataless_count`에 기록한다. Dataless 디렉토리는 스캔 루트로 지정된 경우에도 내용을 읽지 않고 `skipped_dirs`에 기록한다.
 3. **하드 링크 중복 제거(Hard-Link Deduplication)**: `link_count > 1`인 일반 파일에 한해 샤딩된(Sharded) `(dev, ino)` `FxHashSet`으로 기집계 여부를 확인한다. 대다수의 `link_count == 1` 파일은 해시 조회를 건너뛰어 성능을 유지한다.
 4. **심볼릭 링크 차단**: 디렉토리 오픈 시 `O_NOFOLLOW | O_RDONLY | O_DIRECTORY` 플래그를 사용하여 심볼릭 링크 루프 및 이중 집계를 방지한다.
 5. **볼륨 경계 및 가상 파일시스템 제외**: 루트 스캔 경로의 `st_dev`와 다른 마운트 포인트 진입을 기본 차단하고, `/dev`, `/System/Volumes/Data` Firmlink 루프, Time Machine 로컬 스냅샷(`com.apple.TimeMachine.*`) 경로를 탐색에서 제외한다.
@@ -147,7 +148,7 @@ find . -type d -print0 \
 
 | 모드 (`--mode`) | 동작 정의                                                    | 대표 처리 예시                                                                              | 적합한 사용 상황                        |
 | :------------ | :------------------------------------------------------- | :------------------------------------------------------------------------------------ | :------------------------------- |
-| `strict`      | 하위 디렉토리가 0개인 실제 말단 디렉토리만 집계 (`findBigDir.sh` 100% 호환)    | `.../build/intermediates/dex/debug`                                                   | 스크립트와 동일한 결과를 검증하거나 세밀한 폴더를 찾을 때 |
+| `strict`      | 하위 디렉토리가 0개인 실제 말단 디렉토리만 집계 (리프 판정 및 출력 차이는 §1.3 참조)    | `.../build/intermediates/dex/debug`                                                   | 기준 스크립트와 리프 판정 규칙을 비교하거나 세밀한 폴더를 찾을 때 |
 | `bundle`      | macOS 패키지/번들 디렉토리를 단일 원자적 리프(Atomic Leaf)로 취급            | `.app`, `.xcarchive`, `.xcodeproj`, `.framework`, `.photoslibrary`                    | 앱, 아카이브, 패키지 단위로 용량을 정리할 때       |
 | `smart` (기본값) | 알려진 캐시/빌드 산출물 경계를 가상 리프(Virtual Leaf)로 취급하여 하위 전체 용량을 합산 | `node_modules`, `DerivedData/<Project>`, `.gradle/caches`, `target`, `build`, `.venv` | 개발자 머신에서 실용적인 삭제 단위를 즉시 찾을 때     |
 
@@ -166,7 +167,7 @@ housekeeper
 # 홈 디렉토리 대상, 최소 100MB 이상, 상위 200개 TUI 실행
 housekeeper ~ --mode smart --min-size 100M --top 200
 
-# findBigDir.sh 호환 파이프/텍스트 출력 모드 (stdout이 TTY가 아닐 때 자동 전환)
+# strict 모드 결과를 텍스트로 출력하고 상위 20개 표시
 housekeeper ~ --mode strict --plain | head -20
 
 # JSON 출력 (후처리 스크립트 연계)
@@ -193,7 +194,7 @@ housekeeper mcp --allow-permanent --allow-protected
 | `--top <N>`                      | `200`     | 메모리에 유지하고 표시할 최대 결과 개수                        |
 | `--exclude <GLOB>`               | 없음        | 추가 스캔 제외 경로 패턴 (반복 지정 가능)                     |
 | `--threads <N>`                  | 자동 (최대 8) | 병렬 워커 스레드 수                                   |
-| `--plain`                        | 꺼짐        | `용량\t경로` 형식의 탭 구분 텍스트 출력 (`findBigDir.sh` 대체) |
+| `--plain`                        | 꺼짐        | `용량\t경로` 형식의 탭 구분 텍스트 출력 |
 | `--json`                         | 꺼짐        | JSON 배열 형식 출력                                 |
 | `--permanent`                    | 꺼짐        | 기본 삭제 동작을 휴지통 이동 대신 영구 삭제로 변경 (확인 모달 유지)      |
 | `--allow-protected`              | 꺼짐        | `Protected` 등급 경로의 선택 잠금 해제 (주의 필요)           |
@@ -293,7 +294,7 @@ housekeeper mcp --allow-permanent --allow-protected
 
 1. **휴지통 이동 기본값(비폴백)**: `d` 키 실행 시 `trash` 크레이트의 macOS 네이티브 `NSFileManager` API로 휴지통에 이동한다. 휴지통 이동이 실패하더라도 영구 삭제로 자동 전환하지 않고 실패 사유를 그대로 보고한다.
 2. **영구 삭제 이중 차단**: 영구 삭제(`std::fs::remove_dir_all`)는 대문자 `D` 또는 `--permanent` 지정 시에만 열리며, 확인 모달에 `영구 삭제 (복구 불가)` 경고를 명시한다.
-3. **삭제 직전 정규화 및 TOCTOU 동일성 검증**: 사전 검증 시점에 `realpath`와 `(st_dev, st_ino)`를 기록하고, 실행 직전 심볼릭 링크 교체 여부, 부모 경로 변경 여부, `(st_dev, st_ino)` 일치 여부, 절대 금지/보호 상위 경로 여부를 재검증한다. 불일치 시 즉시 거부한다.
+3. **삭제 직전 경로 및 대상 동일성 재검증**: 사전 검증 시점에 `realpath`와 `(st_dev, st_ino)`를 기록하고, 실행 직전 심볼릭 링크 교체 여부, 재정규화 경로 및 `(st_dev, st_ino)` 일치 여부와 삭제 보호 정책을 재검증한다. 불일치하거나 정책상 금지된 대상은 거부한다. 휴지통 이동과 영구 삭제는 경로를 받아 실행하므로, 마지막 검증과 삭제 호출 사이에 경로가 바뀔 수 있다.
 4. **비동기 삭제 및 용량 델타 리포트**: 삭제는 전용 백그라운드 스레드에서 수행하여 진행률과 실패 사유(`EACCES`, 사용 중 파일 등)를 집계한다. 삭제 전후 볼륨 여유 공간(`statvfs`) 변화를 요약 표시하며, Time Machine 로컬 스냅샷이나 Purgeable 공간으로 인해 즉시 반영되지 않을 수 있음을 함께 안내한다.
 5. **터미널 상태 복구(Panic Hook & Signal Handler)**: 패닉이나 `SIGINT`/`SIGTERM` 수신 시에도 항상 `disable_raw_mode()` 및 `LeaveAlternateScreen`을 호출하여 터미널이 깨지지 않도록 보장한다.
 
@@ -329,7 +330,7 @@ housekeeper mcp --allow-permanent --allow-protected
 1. **2단계 확인 강제(2-Phase Confirmation)**: AI 에이전트가 단 한 번의 호출로 파일을 지울 수 없도록 `plan_delete`(사전 검증·식별자 캡처 및 요약 반환) -> 호스트 에이전트에서의 사용자 확인 -> `execute_delete(plan_id, confirm: true)` 순서를 강제한다.
 2. **서버 기동 플래그 하드 락(Hard Lock)**: LLM이 프롬프트 인젝션이나 오판으로 `method: "permanent"` 또는 `allow_protected: true`를 전달하더라도, 서버가 호스트 설정에서 `--allow-permanent` / `--allow-protected` 플래그로 기동되지 않았으면 해당 요청을 즉시 거부한다.
 3. **절대 금지 경로 및 보호 상위 경로 우회 불가**: `/`, `$HOME`, `/Users`, `/System` 등 절대 금지 경로와 그 상위 경로는 어떠한 기동 플래그로도 승인되지 않는다.
-4. **세션 한정 1회용 `PlanStore` 및 `(st_dev, st_ino)` 바인딩**: 발급된 `plan_id`는 메모리 내 `PlanStore`에만 300초 동안 보관되며 `execute_delete` 호출 시 즉시 소진(Single-Use)된다. 계획에 각 대상의 `(st_dev, st_ino)`를 바인딩하여 실행 전 심볼릭 링크 교체나 파일/디렉토리 변경이 감지되면 즉시 거부한다.
+4. **세션 한정 1회용 `PlanStore` 및 `(st_dev, st_ino)` 바인딩**: 운영체제에서 받은 128비트 난수로 `plan_id`를 생성한다. 난수를 얻지 못하면 계획 발급을 거부한다. 메모리에 저장된 계획은 단조 시계 기준으로 300초가 지나면 만료되며, 유효한 계획은 확인된 실행 요청에 한 번만 사용한다. 계획에 각 대상의 `(st_dev, st_ino)`를 바인딩하여 실행 전 심볼릭 링크 교체나 대상 교체가 감지되면 거부한다.
 
 ### 9.4 MCP 클라이언트 연동 예시 (`mcp_config.json`)
 
@@ -350,11 +351,11 @@ housekeeper mcp --allow-permanent --allow-protected
 
 ## 10. 권한 및 배포/릴리즈 전략 (Permissions & GitHub Release Strategy)
 
-### 10.1 TCC 권한 상속 및 호스트별 검증 절차
+### 10.1 macOS 접근 권한 및 호스트별 검증 절차
 
-* CLI 바이너리는 자신을 실행한 터미널 앱(MCP 모드에서는 호스트 IDE 또는 CLI 에이전트 프로세스)의 `Full Disk Access` 권한을 그대로 상속받아 별도 코드 서명이나 런타임 설정이 불필요하다.
-* 터미널과 MCP 호스트는 서로 다른 TCC 주체로 관리되므로, 각각 `~/Library/Mail` 또는 `~/Library/Caches` 스캔 시 `skipped_dirs` 건수를 확인해 권한 부여 여부를 개별 검증한다.
-* `EACCES`/`EPERM`(TCC 거부 또는 SIP 보호) 오류가 발생하면 크래시 없이 해당 디렉토리를 건너뛰고 헤더(또는 MCP 응답의 `skipped_dirs`)에 건수를 표시한다.
+* 보호 영역의 접근 여부는 macOS가 해당 실행에 대해 책임 주체로 판단하는 앱 또는 프로세스와 권한 설정에 따라 달라진다. [Apple Developer Technical Support의 TCC 설명](https://developer.apple.com/forums/thread/702907)
+* 터미널과 MCP 호스트에서 각각 접근이 필요한 경로를 스캔해 결과와 건너뛴 디렉토리 수(`skipped_dirs`)를 확인한다.
+* 스캔 중 하위 디렉토리 접근이 `EACCES` 또는 `EPERM`으로 거부되면 해당 디렉토리를 건너뛰고 TUI 헤더 또는 MCP 응답에 건수를 표시한다. 건수만으로 접근 실패의 원인을 판단하기 어렵다.
 
 ### 10.2 로컬 빌드 및 설치
 

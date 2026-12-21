@@ -9,7 +9,7 @@ macOS(Apple Silicon `arm64`)에서 디스크 공간을 차지하는 대용량 �
 - **단일 패스 병렬 탐색(Single-Pass Parallel Traversal)**: macOS `getattrlistbulk(2)`(64 KB 재사용 버퍼)와 `crossbeam-deque` 워커 풀(4~8개)을 사용하며, `ENOTSUP` 볼륨(exFAT, SMB, NFS 등)에서는 POSIX `read_dir` + `lstat` 폴백으로 자동 전환한다.
 - **APFS 정확성**: `ATTR_FILE_ALLOCSIZE` 기준 집계, iCloud Dataless(`SF_DATALESS`) 비접근 제외, `link_count > 1` 한정 하드 링크 중복 제거, `O_NOFOLLOW` 심볼릭 링크 차단, `st_dev` 볼륨 경계 및 Time Machine 스냅샷 제외를 적용한다.
 - **터미널 및 MCP 통합**: 단일 바이너리 안에 인터랙티브 TUI(`ratatui` + `crossterm`), 파이프 호환 CLI(`--plain`, `--json`), stdio JSON-RPC 2.0 MCP 서버(`housekeeper mcp`)를 모두 포함한다.
-- **TCC 권한 상속**: 별도 코드 서명이나 `.app` 번들 없이, 실행한 터미널(또는 호스트 MCP 클라이언트)의 전체 디스크 접근 권한(Full Disk Access)을 그대로 상속받는다.
+- **macOS 접근 권한**: 보호 영역에 대한 접근은 실행 환경과 권한 설정에 따라 달라진다. 터미널과 MCP 호스트에서 각각 스캔 결과를 확인할 수 있다.
 
 실측 벤치마크 (`housekeeper/target`, 디렉토리 1,301개 / 파일 4,809개, Apple Silicon 내장 NVMe):
 
@@ -153,7 +153,7 @@ housekeeper ~ --mode strict --plain --min-size 0 | head -20
 | :--- | :--- | :--- | :--- |
 | `smart` (기본) | 알려진 캐시/빌드/번들 경계를 가상 리프로 취급하여 하위 전체 용량을 합산 | `node_modules`, `.venv`, `DerivedData/<Project>`, `Archives/<Archive>`, `.gradle/caches/<item>`, `Library/Caches/<item>`, `Cargo.toml` 기반 `target`, `Package.swift` 기반 `.build`, `build.gradle`/`pubspec.yaml`/`CMakeLists.txt` 기반 `build`, `Podfile` 기반 `Pods` | 개발자 머신에서 실용적인 삭제 단위를 한눈에 찾을 때 |
 | `bundle` | macOS 패키지/번들 디렉토리를 단일 리프로 취급 | `.app`, `.xcarchive`, `.xcodeproj`, `.xcworkspace`, `.framework`, `.photoslibrary`, `.appex`, `.bundle`, `.kext`, `.plugin`, `.pkg`, `.playground`, `.rtfd` | 앱·아카이브·패키지 단위로 정리할 때 |
-| `strict` | 하위 디렉토리가 없는 실제 말단 디렉토리만 집계 | `.../build/intermediates/dex/debug` | `findBigDir.sh`와 동일한 결과를 검증하거나 세밀한 말단 폴더를 찾을 때 |
+| `strict` | 하위 디렉토리가 없는 실제 말단 디렉토리만 집계 | `.../build/intermediates/dex/debug` | 세밀한 말단 폴더를 찾거나 기준 스크립트와 리프 판정을 비교할 때 ([호환 범위](docs/PRD.md#13-findbigdirsh-호환-범위)) |
 
 ### 위험도 등급 (`RISK`)
 
@@ -278,7 +278,7 @@ custom_protected_rules = [
 
 ## macOS 권한 설정 및 문제 해결
 
-- **헤더에 `skip: N`이 크게 표시되는 경우**: `~/Library` 등 TCC 보호 영역 접근 권한이 부족하다. 시스템 설정 -> 개인정보 보호 및 보안 -> 전체 디스크 접근 권한에서 현재 사용 중인 터미널 앱(Terminal.app, iTerm2, Ghostty 등) 또는 MCP 호스트 앱을 허용한 뒤 다시 실행한다.
+- **헤더에 `skip: N`이 크게 표시되는 경우**: 접근 권한 부족 등으로 일부 디렉토리가 스캔에서 빠졌을 수 있다. 보호 경로를 스캔해야 한다면 시스템 설정의 개인정보 보호 및 보안에서 전체 디스크 접근 권한을 확인한 뒤, 실제 사용하는 터미널 또는 MCP 호스트에서 해당 경로를 다시 스캔한다.
 - **삭제 후 Finder 여유 공간이 바로 늘어나지 않는 경우**: APFS 로컬 스냅샷(Time Machine)이나 Purgeable 공간이 블록을 점유하고 있을 수 있다. `tmutil listlocalsnapshots /` 명령으로 스냅샷 존재 여부를 확인할 수 있다.
 - **`housekeeper: command not found`**: `cargo install --path .`로 설치했다면 `~/.cargo/bin`이 `PATH`에 포함되어 있는지 확인하고 `source ~/.zshrc`를 실행한다.
 - **GitHub Releases 다운로드 바이너리 실행 차단(Gatekeeper)**: `xattr -dr com.apple.quarantine <housekeeper 경로>`를 1회 실행하여 격리 속성을 해제한다.
