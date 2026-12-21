@@ -1,7 +1,7 @@
 use housekeeper::model::{LeafMode, RiskLevel, ScanOptions};
 use housekeeper::scanner::{bulk_macos, fallback, scan_blocking};
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use tempfile::TempDir;
 
 /// 테스트용 파일 생성 (실제 할당 크기를 보장하기 위해 내용 기록)
@@ -157,4 +157,31 @@ fn respects_min_size_and_top_n_limits() {
     let res = scan_blocking(opts);
     assert_eq!(res.top_entries.len(), 1);
     assert!(res.top_entries[0].path.ends_with("big"));
+}
+
+#[test]
+fn scanner_skips_unreadable_directory_and_continues_scanning() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let denied = tmp.path().join("Fixture.app/denied");
+    write_bytes(&denied.join("hidden.bin"), 8192);
+    write_bytes(&tmp.path().join("Fixture.app/visible/local.bin"), 4096);
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let read_error = fs::read_dir(&denied).unwrap_err();
+    let scans = [LeafMode::Strict, LeafMode::Bundle]
+        .map(|mode| scan_blocking(default_opts(tmp.path(), mode)));
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(read_error.kind(), std::io::ErrorKind::PermissionDenied);
+    for res in scans {
+        assert!(res.is_finished);
+        assert_eq!(res.skipped_dirs, 1);
+        assert_eq!(res.visited_files, 1);
+        assert_eq!(res.top_entries.len(), 1);
+        assert_eq!(res.top_entries[0].logical_bytes, 4096);
+    }
 }

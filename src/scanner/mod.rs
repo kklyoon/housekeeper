@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// sys/stat.h
+#[cfg(target_os = "macos")]
+pub(super) const SF_DATALESS: u32 = 0x4000_0000;
+
 /// 단일 디렉토리 열거 결과의 개별 엔트리
 #[derive(Debug, Clone)]
 pub struct DirEntryRaw {
@@ -178,7 +182,7 @@ pub fn scan_streaming(options: ScanOptions) -> ScanHandle {
     let cancel_for_thread = Arc::clone(&cancel_flag);
 
     thread::spawn(move || {
-        run_scan(options, tx, cancel_for_thread);
+        run_scan(options, tx, cancel_for_thread, read_dir_auto);
     });
 
     ScanHandle { rx, cancel_flag }
@@ -201,13 +205,26 @@ struct SharedState {
     top_n: Mutex<TopNHeap>,
 }
 
-fn run_scan(options: ScanOptions, tx: Sender<ScanProgress>, cancel: Arc<AtomicBool>) {
+fn run_scan(
+    options: ScanOptions,
+    tx: Sender<ScanProgress>,
+    cancel: Arc<AtomicBool>,
+    read_directory: impl Fn(&Path, &mut [u8], &AtomicBool) -> Result<DirScanOutput, DirScanError>
+    + Copy
+    + Send
+    + 'static,
+) {
     let start = Instant::now();
     let root_path = std::fs::canonicalize(&options.root_path)
         .unwrap_or_else(|_| options.root_path.clone());
-    let root_dev = std::fs::symlink_metadata(&root_path)
-        .map(|m| m.dev())
-        .unwrap_or(0);
+    let root_metadata = std::fs::symlink_metadata(&root_path).ok();
+    let root_dev = root_metadata.as_ref().map_or(0, MetadataExt::dev);
+    #[cfg(target_os = "macos")]
+    let root_dataless = root_metadata.is_some_and(|metadata| {
+        std::os::darwin::fs::MetadataExt::st_flags(&metadata) & SF_DATALESS != 0
+    });
+    #[cfg(not(target_os = "macos"))]
+    let root_dataless = false;
 
     let rules = RuleEngine::new(
         options.excluded_patterns,
@@ -216,7 +233,9 @@ fn run_scan(options: ScanOptions, tx: Sender<ScanProgress>, cancel: Arc<AtomicBo
     );
 
     let injector = Injector::new();
-    injector.push(root_path);
+    if !root_dataless {
+        injector.push(root_path);
+    }
 
     let state = Arc::new(SharedState {
         injector,
@@ -227,8 +246,8 @@ fn run_scan(options: ScanOptions, tx: Sender<ScanProgress>, cancel: Arc<AtomicBo
         root_dev,
         visited_dirs: AtomicU64::new(0),
         visited_files: AtomicU64::new(0),
-        skipped_dirs: AtomicU64::new(0),
-        active_tasks: AtomicUsize::new(1),
+        skipped_dirs: AtomicU64::new(u64::from(root_dataless)),
+        active_tasks: AtomicUsize::new(usize::from(!root_dataless)),
         used_fallback: AtomicBool::new(false),
         cancel,
         top_n: Mutex::new(TopNHeap::new(options.top_n_limit)),
@@ -274,7 +293,7 @@ fn run_scan(options: ScanOptions, tx: Sender<ScanProgress>, cancel: Arc<AtomicBo
             while !state_w.cancel.load(Ordering::Relaxed) {
                 let maybe_dir = pop_task(&local, &state_w.injector, &stealers_w);
                 if let Some(dir_path) = maybe_dir {
-                    process_directory(&state_w, &local, &dir_path, &mut buf);
+                    process_directory(&state_w, &local, &dir_path, &mut buf, &read_directory);
                     state_w.active_tasks.fetch_sub(1, Ordering::AcqRel);
                 } else {
                     if state_w.active_tasks.load(Ordering::Acquire) == 0 {
@@ -346,10 +365,11 @@ fn process_directory(
     local: &Worker<PathBuf>,
     dir_path: &Path,
     buf: &mut [u8],
+    read_directory: &impl Fn(&Path, &mut [u8], &AtomicBool) -> Result<DirScanOutput, DirScanError>,
 ) {
     state.visited_dirs.fetch_add(1, Ordering::Relaxed);
 
-    let output = match read_dir_auto(dir_path, buf, &state.used_fallback) {
+    let output = match read_directory(dir_path, buf, &state.used_fallback) {
         Ok(out) => out,
         Err(_) => {
             state.skipped_dirs.fetch_add(1, Ordering::Relaxed);
@@ -381,13 +401,18 @@ fn process_directory(
             if state.root_dev != 0 && entry.dev != state.root_dev {
                 continue;
             }
+            if entry.is_dataless {
+                state.skipped_dirs.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
 
             if state
                 .rules
                 .is_virtual_leaf(state.mode, &child_path, &entry.name)
             {
                 // Bundle/Smart 가상 리프: 하위 전체 용량을 반복적(Iterative)으로 합산
-                if let Some(leaf) = accumulate_virtual_leaf(state, &child_path, buf) {
+                if let Some(leaf) = accumulate_virtual_leaf(state, &child_path, buf, read_directory)
+                {
                     push_if_qualifies(state, leaf);
                 }
             } else {
@@ -440,6 +465,7 @@ fn accumulate_virtual_leaf(
     state: &SharedState,
     leaf_root: &Path,
     buf: &mut [u8],
+    read_directory: &impl Fn(&Path, &mut [u8], &AtomicBool) -> Result<DirScanOutput, DirScanError>,
 ) -> Option<LeafEntry> {
     let mut stack = vec![leaf_root.to_path_buf()];
     let mut total_alloc: u64 = 0;
@@ -454,7 +480,7 @@ fn accumulate_virtual_leaf(
         }
         state.visited_dirs.fetch_add(1, Ordering::Relaxed);
 
-        let output = match read_dir_auto(&current, buf, &state.used_fallback) {
+        let output = match read_directory(&current, buf, &state.used_fallback) {
             Ok(out) => out,
             Err(_) => {
                 state.skipped_dirs.fetch_add(1, Ordering::Relaxed);
@@ -476,6 +502,10 @@ fn accumulate_virtual_leaf(
                     continue;
                 }
                 if state.root_dev != 0 && entry.dev != state.root_dev {
+                    continue;
+                }
+                if entry.is_dataless {
+                    state.skipped_dirs.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 stack.push(child);
@@ -523,5 +553,83 @@ fn push_if_qualifies(state: &SharedState, entry: LeafEntry) {
     }
     if let Ok(mut guard) = state.top_n.lock() {
         guard.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_entry(name: &str, is_dir: bool, is_dataless: bool) -> DirEntryRaw {
+        DirEntryRaw {
+            name: name.into(),
+            is_dir,
+            is_file: !is_dir,
+            is_dataless,
+            dev: 1,
+            inode: 1,
+            link_count: 1,
+            allocated_bytes: if is_dir { 0 } else { 4096 },
+            logical_bytes: if is_dir { 0 } else { 512 },
+            modified_epoch_secs: 0,
+        }
+    }
+
+    #[test]
+    fn excludes_dataless_files_and_skips_dataless_directories_in_both_traversals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("scan_root");
+        for mode in [LeafMode::Strict, LeafMode::Bundle] {
+            let (tx, rx) = unbounded();
+            run_scan(
+                ScanOptions {
+                    root_path: root.clone(),
+                    mode,
+                    min_allocated_bytes: 0,
+                    top_n_limit: 10,
+                    max_workers: 1,
+                    excluded_patterns: Vec::new(),
+                    custom_safe_patterns: Vec::new(),
+                    custom_protected_patterns: Vec::new(),
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                |path, _, _| {
+                    let entries = match path.file_name().and_then(|name| name.to_str()) {
+                        Some("scan_root") => vec![
+                            fixture_entry("Fixture.app", true, false),
+                            fixture_entry("dataless-at-root", true, true),
+                        ],
+                        Some("Fixture.app") => vec![
+                            fixture_entry("visible", true, false),
+                            fixture_entry("dataless-in-bundle", true, true),
+                        ],
+                        Some("visible") => vec![
+                            fixture_entry("local.bin", false, false),
+                            fixture_entry("dataless.bin", false, true),
+                        ],
+                        _ => panic!("unexpected directory read: {}", path.display()),
+                    };
+                    Ok(DirScanOutput {
+                        dir_dev: 1,
+                        dir_mtime: 0,
+                        entries,
+                    })
+                },
+            );
+
+            let progress = rx.try_iter().last().unwrap();
+            assert!(progress.is_finished);
+            assert_eq!(progress.visited_dirs, 3);
+            assert_eq!(progress.skipped_dirs, 2);
+            assert_eq!(progress.visited_files, 1);
+            let [leaf] = progress.top_entries.as_slice() else {
+                panic!("expected one leaf in {mode:?} mode");
+            };
+            assert_eq!(leaf.allocated_bytes, 4096);
+            assert_eq!(leaf.logical_bytes, 512);
+            assert_eq!(leaf.file_count, 1);
+            assert_eq!(leaf.dataless_count, 1);
+        }
     }
 }

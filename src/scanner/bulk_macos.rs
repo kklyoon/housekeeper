@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-use super::{DirEntryRaw, DirScanError, DirScanOutput};
+use super::{DirEntryRaw, DirScanError, DirScanOutput, SF_DATALESS};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
@@ -42,10 +42,6 @@ const FSOPT_NOFOLLOW: u64 = 0x0000_0001;
 const VREG: u32 = 1;
 #[cfg(target_os = "macos")]
 const VDIR: u32 = 2;
-
-// sys/stat.h
-#[cfg(target_os = "macos")]
-const SF_DATALESS: u32 = 0x4000_0000;
 
 /// 워커별 재사용 getattrlistbulk 버퍼 크기 (64 KB)
 pub const BULK_BUFFER_SIZE: usize = 64 * 1024;

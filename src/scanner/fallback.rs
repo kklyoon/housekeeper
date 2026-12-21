@@ -3,9 +3,8 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-// macOS SF_DATALESS 플래그 (stat.h)
 #[cfg(target_os = "macos")]
-const SF_DATALESS: u32 = 0x4000_0000;
+use super::SF_DATALESS;
 
 /// ENOTSUP(외장 exFAT, SMB, NFS 등) 또는 비-macOS 환경용 POSIX read_dir + lstat 폴백
 pub fn read_dir_fallback(dir_path: &Path) -> Result<DirScanOutput, DirScanError> {

@@ -7,6 +7,15 @@ use std::sync::atomic::AtomicBool;
 /// 디렉토리 직계 항목별(하위 디렉토리는 재귀 합산) 상위 대용량 항목 목록 조회
 /// max_depth_entries로 과도한 탐색 비용을 방지하여 UI/MCP 응답성을 유지
 pub fn inspect_top_entries(dir_path: &Path, top_n: usize) -> std::io::Result<Vec<InspectedEntry>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::darwin::fs::MetadataExt;
+
+        if std::fs::symlink_metadata(dir_path)?.st_flags() & crate::scanner::SF_DATALESS != 0 {
+            return Ok(Vec::new());
+        }
+    }
+
     let limit = top_n.clamp(1, 100);
     let mut buf = vec![0u8; BULK_BUFFER_SIZE];
     let used_fallback = AtomicBool::new(false);
@@ -20,6 +29,9 @@ pub fn inspect_top_entries(dir_path: &Path, top_n: usize) -> std::io::Result<Vec
 
     let mut items = Vec::with_capacity(output.entries.len());
     for entry in output.entries {
+        if entry.is_dataless {
+            continue;
+        }
         let child_path = dir_path.join(&entry.name);
         if entry.is_dir {
             let (alloc, logical) = sum_dir_bounded(&child_path, &mut buf, &used_fallback);
@@ -30,7 +42,7 @@ pub fn inspect_top_entries(dir_path: &Path, top_n: usize) -> std::io::Result<Vec
                 allocated_bytes: alloc,
                 logical_bytes: logical,
             });
-        } else if entry.is_file && !entry.is_dataless {
+        } else if entry.is_file {
             items.push(InspectedEntry {
                 name: entry.name,
                 path: child_path,
@@ -67,11 +79,13 @@ fn sum_dir_bounded(dir_path: &Path, buf: &mut [u8], used_fallback: &AtomicBool) 
         };
         for entry in out.entries {
             seen += 1;
-            if entry.is_dir {
-                stack.push(current.join(&entry.name));
-            } else if entry.is_file && !entry.is_dataless {
-                alloc = alloc.saturating_add(entry.allocated_bytes);
-                logical = logical.saturating_add(entry.logical_bytes);
+            if !entry.is_dataless {
+                if entry.is_dir {
+                    stack.push(current.join(&entry.name));
+                } else if entry.is_file {
+                    alloc = alloc.saturating_add(entry.allocated_bytes);
+                    logical = logical.saturating_add(entry.logical_bytes);
+                }
             }
             if seen >= MAX_ENTRIES {
                 break;
