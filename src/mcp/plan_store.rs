@@ -1,6 +1,7 @@
 use crate::model::{DeleteMethod, DeletePlan, TargetIdentity};
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, hash_map::Entry};
+use std::io;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 삭제 계획 유효 기간 (300초 = 5분)
 pub const PLAN_TTL_SECS: i64 = 300;
@@ -8,8 +9,7 @@ pub const PLAN_TTL_SECS: i64 = 300;
 /// 세션 한정 메모리 내 1회용 DeletePlan 저장소
 #[derive(Default)]
 pub struct PlanStore {
-    plans: HashMap<String, DeletePlan>,
-    seq: u64,
+    plans: HashMap<String, (DeletePlan, Instant)>,
 }
 
 impl PlanStore {
@@ -31,40 +31,85 @@ impl PlanStore {
         approved_targets: Vec<TargetIdentity>,
         method: DeleteMethod,
         estimated_bytes: u64,
-    ) -> DeletePlan {
-        self.prune_expired();
-        self.seq += 1;
-        let now = Self::now_secs();
-        let pid = std::process::id();
-        let plan_id = format!("plan-{pid}-{now}-{}", self.seq);
+    ) -> io::Result<DeletePlan> {
+        self.prune_expired(Instant::now());
+        let (plan_id, slot) = loop {
+            let plan_id = random_plan_id()?;
+            if let Entry::Vacant(slot) = self.plans.entry(plan_id.clone()) {
+                break (plan_id, slot);
+            }
+        };
         let plan = DeletePlan {
-            plan_id: plan_id.clone(),
+            plan_id,
             approved_targets,
             method,
             estimated_bytes,
-            expires_at_epoch_secs: now + PLAN_TTL_SECS,
+            expires_at_epoch_secs: Self::now_secs() + PLAN_TTL_SECS,
         };
-        self.plans.insert(plan_id, plan.clone());
-        plan
+        let deadline = Instant::now() + Duration::from_secs(PLAN_TTL_SECS as u64);
+        slot.insert((plan.clone(), deadline));
+        Ok(plan)
     }
 
     /// plan_id를 1회 소진하여 꺼냄 (만료되었거나 없으면 에러 반환)
     pub fn take_valid_plan(&mut self, plan_id: &str) -> Result<DeletePlan, String> {
-        self.prune_expired();
-        let Some(plan) = self.plans.remove(plan_id) else {
-            return Err(
+        self.prune_expired(Instant::now());
+        self.plans
+            .remove(plan_id)
+            .map(|(plan, _)| plan)
+            .ok_or_else(|| {
                 "유효하지 않거나 이미 사용/만료된 plan_id입니다. plan_delete를 다시 호출하세요."
-                    .to_string(),
-            );
-        };
-        if plan.expires_at_epoch_secs < Self::now_secs() {
-            return Err("plan_id가 만료되었습니다 (TTL 300초).".to_string());
-        }
-        Ok(plan)
+                    .to_string()
+            })
     }
 
-    fn prune_expired(&mut self) {
-        let now = Self::now_secs();
-        self.plans.retain(|_, p| p.expires_at_epoch_secs >= now);
+    fn prune_expired(&mut self, now: Instant) {
+        self.plans.retain(|_, (_, deadline)| now < *deadline);
+    }
+}
+
+fn random_plan_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: bytes is writable for its entire length, below getentropy's 256-byte limit.
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("plan-{:032x}", u128::from_be_bytes(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_expired_plan_without_consuming_another_plan() {
+        let mut store = PlanStore::new();
+        let expired = store
+            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .unwrap();
+        let active = store
+            .create_plan(Vec::new(), DeleteMethod::Permanent, 0)
+            .unwrap();
+        store.plans.get_mut(&expired.plan_id).unwrap().1 = Instant::now();
+
+        assert!(store.take_valid_plan(&expired.plan_id).is_err());
+        assert!(store.take_valid_plan(&active.plan_id).is_ok());
+        assert!(store.take_valid_plan(&active.plan_id).is_err());
+    }
+
+    #[test]
+    fn generates_distinct_128_bit_plan_ids() {
+        let mut store = PlanStore::new();
+        let first = store
+            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .unwrap();
+        let second = store
+            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .unwrap();
+        let hex = first.plan_id.strip_prefix("plan-").unwrap();
+
+        assert_eq!(hex.len(), 32);
+        assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first.plan_id, second.plan_id);
     }
 }

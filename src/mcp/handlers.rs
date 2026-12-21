@@ -366,6 +366,7 @@ fn tool_plan_delete(
         Some(
             plan_store
                 .create_plan(validation.approved_targets.clone(), method, estimated_bytes)
+                .map_err(|err| format!("삭제 계획 ID를 생성할 수 없습니다: {err}"))?
                 .plan_id,
         )
     };
