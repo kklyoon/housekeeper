@@ -7,13 +7,18 @@ use crate::model::{
     parse_size,
 };
 use crate::rules::RuleEngine;
+use crate::scanner::hardlink::HardlinkTracker;
 use crate::scanner::scan_blocking;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+
+const MAX_DELETE_PATHS: usize = 64;
 
 /// tools/list 응답용 도구 메타데이터 정의
-pub fn tools_list_value() -> Value {
-    json!({
+pub fn tools_list_value(allow_delete: bool) -> Value {
+    let mut result = json!({
         "tools": [
             {
                 "name": "scan_leaf_dirs",
@@ -61,7 +66,7 @@ pub fn tools_list_value() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_DELETE_PATHS },
                         "method": { "type": "string", "enum": ["trash", "permanent"], "default": "trash" },
                         "allow_protected": { "type": "boolean", "default": false }
                     },
@@ -93,7 +98,16 @@ pub fn tools_list_value() -> Value {
                 }
             }
         ]
-    })
+    });
+    if !allow_delete && let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("plan_delete" | "execute_delete")
+            )
+        });
+    }
+    result
 }
 
 /// resources/list 응답 정의
@@ -120,8 +134,7 @@ pub fn handle_resource_read(uri: &str, config: &AppConfig) -> Result<Value, Stri
         config.custom_safe_rules.clone(),
         config.custom_protected_rules.clone(),
     );
-    let json_text =
-        serde_json::to_string_pretty(&rules.summary()).map_err(|e| e.to_string())?;
+    let json_text = serde_json::to_string_pretty(&rules.summary()).map_err(|e| e.to_string())?;
     Ok(json!({
         "contents": [
             {
@@ -144,6 +157,9 @@ pub fn handle_tool_call(
     let result = match tool_name {
         "scan_leaf_dirs" => tool_scan_leaf_dirs(args, app_cfg),
         "inspect_dir" => tool_inspect_dir(args, app_cfg),
+        "plan_delete" | "execute_delete" if !server_cfg.allow_delete => {
+            Err("삭제 도구는 --allow-delete로 서버를 기동해야 사용할 수 있습니다.".to_string())
+        }
         "plan_delete" => tool_plan_delete(args, server_cfg, app_cfg, plan_store),
         "execute_delete" => tool_execute_delete(args, server_cfg, app_cfg, plan_store),
         _ => Err(format!("지원하지 않는 도구입니다: {tool_name}")),
@@ -305,8 +321,10 @@ fn tool_plan_delete(
         .get("paths")
         .and_then(Value::as_array)
         .ok_or_else(|| "필수 파라미터 'paths' 배열이 누락되었습니다.".to_string())?;
-    if paths_arr.is_empty() {
-        return Err("paths 배열은 최소 1개 이상이어야 합니다.".to_string());
+    if !(1..=MAX_DELETE_PATHS).contains(&paths_arr.len()) {
+        return Err(format!(
+            "paths 배열은 1개 이상 {MAX_DELETE_PATHS}개 이하여야 합니다."
+        ));
     }
 
     let method = match args
@@ -341,12 +359,13 @@ fn tool_plan_delete(
 
     let raw_paths: Vec<PathBuf> = paths_arr
         .iter()
-        .filter_map(Value::as_str)
-        .map(expand_tilde)
-        .collect();
-    if raw_paths.is_empty() {
-        return Err("유효한 문자열 경로가 없습니다.".to_string());
-    }
+        .map(|path| {
+            path.as_str()
+                .filter(|path| !path.is_empty())
+                .map(expand_tilde)
+                .ok_or_else(|| "paths의 항목은 비어 있지 않은 문자열이어야 합니다.".to_string())
+        })
+        .collect::<Result<_, _>>()?;
 
     let rules = RuleEngine::new(
         app_cfg.excludes.clone(),
@@ -355,17 +374,19 @@ fn tool_plan_delete(
     );
     let validation = validate_targets(&raw_paths, &rules, requested_protected, None);
 
-    let mut estimated_bytes: u64 = 0;
-    for p in &validation.approved {
-        estimated_bytes = estimated_bytes.saturating_add(estimate_path_size(p));
-    }
+    let (estimated_bytes, estimated_bytes_incomplete) = estimate_paths_size(&validation.approved);
 
     let plan_id = if validation.approved_targets.is_empty() {
         None
     } else {
         Some(
             plan_store
-                .create_plan(validation.approved_targets.clone(), method, estimated_bytes)
+                .create_plan(
+                    validation.approved_targets.clone(),
+                    method,
+                    requested_protected,
+                    estimated_bytes,
+                )
                 .map_err(|err| format!("삭제 계획 ID를 생성할 수 없습니다: {err}"))?
                 .plan_id,
         )
@@ -378,7 +399,8 @@ fn tool_plan_delete(
         "approved": validation.approved,
         "approved_identities": validation.approved_targets,
         "rejected": validation.rejected,
-        "estimated_bytes": estimated_bytes
+        "estimated_bytes": estimated_bytes,
+        "estimated_bytes_incomplete": estimated_bytes_incomplete
     }))
 }
 
@@ -418,7 +440,7 @@ fn tool_execute_delete(
         &plan.approved_targets,
         plan.method,
         &rules,
-        server_cfg.allow_protected,
+        plan.allow_protected && server_cfg.allow_protected,
         None,
         false,
     );
@@ -426,35 +448,51 @@ fn tool_execute_delete(
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
-/// plan_delete 요약용 경로 크기 산출 (bounded scanner 재사용)
-fn estimate_path_size(path: &Path) -> u64 {
-    if path.is_file() {
-        return std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+/// Estimate allocated bytes with one traversal budget for the entire plan.
+fn estimate_paths_size(paths: &[PathBuf]) -> (u64, bool) {
+    const MAX_ESTIMATE_ENTRIES: usize = 50_000;
+    let mut pending = paths.to_vec();
+    let mut remaining = MAX_ESTIMATE_ENTRIES - pending.len();
+    let mut estimated = 0u64;
+    let mut incomplete = false;
+    let hardlinks = HardlinkTracker::default();
+
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            incomplete = true;
+            continue;
+        };
+        #[cfg(target_os = "macos")]
+        if std::os::darwin::fs::MetadataExt::st_flags(&metadata) & crate::scanner::SF_DATALESS != 0
+        {
+            incomplete = true;
+            continue;
+        }
+        if metadata.is_file() {
+            if metadata.nlink() == 1 || hardlinks.record_if_new(metadata.dev(), metadata.ino()) {
+                estimated = estimated.saturating_add(metadata.blocks().saturating_mul(512));
+            }
+        } else if metadata.is_dir() {
+            if remaining == 0 {
+                incomplete = true;
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(path) else {
+                incomplete = true;
+                continue;
+            };
+            for entry in entries {
+                if remaining == 0 {
+                    incomplete = true;
+                    break;
+                }
+                remaining -= 1;
+                match entry {
+                    Ok(entry) => pending.push(entry.path()),
+                    Err(_) => incomplete = true,
+                }
+            }
+        }
     }
-    let progress = scan_blocking(ScanOptions {
-        root_path: path.to_path_buf(),
-        mode: LeafMode::Smart,
-        min_allocated_bytes: 0,
-        top_n_limit: 500,
-        max_workers: default_worker_count(),
-        excluded_patterns: Vec::new(),
-        custom_safe_patterns: Vec::new(),
-        custom_protected_patterns: Vec::new(),
-    });
-    if !progress.top_entries.is_empty() {
-        progress
-            .top_entries
-            .iter()
-            .map(|e| e.allocated_bytes)
-            .fold(0u64, u64::saturating_add)
-    } else {
-        inspect_top_entries(path, 100)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|i| i.allocated_bytes)
-                    .fold(0u64, u64::saturating_add)
-            })
-            .unwrap_or(0)
-    }
+    (estimated, incomplete)
 }

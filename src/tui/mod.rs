@@ -1,7 +1,7 @@
 pub mod state;
 pub mod view;
 
-use crate::deleter::execute_delete;
+use crate::deleter::execute_delete_with_identities;
 use crate::inspector::inspect_top_entries;
 use crate::model::{DeleteMethod, DeleteReport, ScanOptions};
 use crate::rules::RuleEngine;
@@ -16,7 +16,6 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{InputMode, RiskFilter, TuiState};
 use std::io;
-use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -173,36 +172,37 @@ fn handle_key_event(
     match state.input_mode {
         InputMode::ConfirmDelete(method) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let targets: Vec<PathBuf> = state
-                    .selected_entries()
-                    .into_iter()
-                    .map(|e| e.path.clone())
-                    .collect();
                 state.input_mode = InputMode::Normal;
-                if targets.is_empty() {
+                let Some(preview) = state.delete_preview.take() else {
                     return;
-                }
+                };
+                let mut validation = preview.validation;
                 state.is_deleting = true;
-                state.status_message = Some(format!("{} 실행 중...", targets.len()));
+                state.status_message = Some(format!(
+                    "{}건 실행 중...",
+                    validation.approved_targets.len()
+                ));
                 let tx = delete_tx.clone();
                 let rules_clone = rules.clone();
                 let allow_protected = state.allow_protected;
                 let scan_root = state.root_path.clone();
                 let dry_run = state.dry_run;
                 thread::spawn(move || {
-                    let report = execute_delete(
-                        &targets,
+                    let mut report = execute_delete_with_identities(
+                        &validation.approved_targets,
                         method,
                         &rules_clone,
                         allow_protected,
                         Some(&scan_root),
                         dry_run,
                     );
+                    validation.append_rejections(&mut report);
                     let _ = tx.send(report);
                 });
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 state.input_mode = InputMode::Normal;
+                state.delete_preview = None;
                 state.status_message = Some("삭제를 취소했습니다.".to_string());
             }
             _ => {}
@@ -290,24 +290,8 @@ fn handle_key_event(
             KeyCode::Char('?') | KeyCode::Char('h') => {
                 state.input_mode = InputMode::Help;
             }
-            KeyCode::Char('d') => {
-                let (count, _) = state.selection_summary();
-                if count == 0 {
-                    state.status_message =
-                        Some("먼저 Space 키로 삭제할 항목을 선택하세요.".to_string());
-                } else {
-                    state.input_mode = InputMode::ConfirmDelete(state.default_delete_method);
-                }
-            }
-            KeyCode::Char('D') => {
-                let (count, _) = state.selection_summary();
-                if count == 0 {
-                    state.status_message =
-                        Some("먼저 Space 키로 삭제할 항목을 선택하세요.".to_string());
-                } else {
-                    state.input_mode = InputMode::ConfirmDelete(DeleteMethod::Permanent);
-                }
-            }
+            KeyCode::Char('d') => state.prepare_delete(state.default_delete_method, rules),
+            KeyCode::Char('D') => state.prepare_delete(DeleteMethod::Permanent, rules),
             _ => {}
         },
     }

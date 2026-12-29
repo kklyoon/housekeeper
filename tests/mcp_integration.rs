@@ -3,6 +3,7 @@ mod mcp_tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use tempfile::TempDir;
 
@@ -99,10 +100,7 @@ mod mcp_tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            vec!["scan_leaf_dirs", "inspect_dir", "plan_delete", "execute_delete"]
-        );
+        assert_eq!(names, vec!["scan_leaf_dirs", "inspect_dir"]);
 
         // 3. resources/read
         let res = client.request("resources/read", json!({ "uri": "housekeeper://rules" }));
@@ -141,7 +139,37 @@ mod mcp_tests {
             "bundle.js"
         );
 
-        // 6. 하드 락: 기본 기동에서는 permanent 삭제 계획이 거부되어야 함
+        let denied_delete = client.request(
+            "tools/call",
+            json!({
+                "name": "plan_delete",
+                "arguments": { "paths": [nm] }
+            }),
+        );
+        assert_eq!(denied_delete["result"]["isError"], true);
+        assert!(nm.exists());
+
+        let denied_execute = client.request(
+            "tools/call",
+            json!({
+                "name": "execute_delete",
+                "arguments": { "plan_id": "unissued", "confirm": true }
+            }),
+        );
+        assert_eq!(denied_execute["result"]["isError"], true);
+        assert!(
+            denied_execute["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-delete")
+        );
+
+        let mut client = McpClient::spawn(&["--allow-delete"]);
+        let tools = client.request("tools/list", json!({}));
+        assert_eq!(tools["result"]["tools"][2]["name"], "plan_delete");
+        assert_eq!(tools["result"]["tools"][3]["name"], "execute_delete");
+
+        // 6. 삭제 기동에서도 별도 플래그가 없으면 permanent 삭제 계획은 거부된다.
         let denied_perm = client.request(
             "tools/call",
             json!({
@@ -151,7 +179,7 @@ mod mcp_tests {
         );
         assert_eq!(denied_perm["result"]["isError"], true);
 
-        // 7. 하드 락: 기본 기동에서는 allow_protected 요청이 거부되어야 함
+        // 7. 별도 플래그가 없으면 allow_protected 요청은 거부된다.
         let denied_prot = client.request(
             "tools/call",
             json!({
@@ -169,7 +197,7 @@ mod mcp_tests {
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("a.bin"), vec![0u8; 4096]).unwrap();
 
-        let mut client = McpClient::spawn(&["--allow-permanent"]);
+        let mut client = McpClient::spawn(&["--allow-delete", "--allow-permanent"]);
         let _ = client.request("initialize", json!({ "protocolVersion": "2024-11-05" }));
 
         // 1단계: plan_delete
@@ -181,6 +209,15 @@ mod mcp_tests {
             }),
         );
         assert_eq!(plan["result"]["isError"], false);
+        let allocated_bytes = fs::metadata(target.join("a.bin")).unwrap().blocks() * 512;
+        assert_eq!(
+            plan["result"]["structuredContent"]["estimated_bytes"],
+            allocated_bytes
+        );
+        assert_eq!(
+            plan["result"]["structuredContent"]["estimated_bytes_incomplete"],
+            false
+        );
         let plan_id = plan["result"]["structuredContent"]["plan_id"]
             .as_str()
             .expect("plan_id 발급 필요")
@@ -229,7 +266,7 @@ mod mcp_tests {
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("old.bin"), b"old").unwrap();
 
-        let mut client = McpClient::spawn(&["--allow-permanent"]);
+        let mut client = McpClient::spawn(&["--allow-delete", "--allow-permanent"]);
         let _ = client.request("initialize", json!({ "protocolVersion": "2024-11-05" }));
 
         // 1. plan_delete 발급 후 대상 디렉토리를 새로 생성(inode 변경)

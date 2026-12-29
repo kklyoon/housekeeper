@@ -1,8 +1,12 @@
+use crate::deleter::capture_identity;
+use crate::model::TargetIdentity;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const STANDARD_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Package {
@@ -35,42 +39,140 @@ impl Package {
         }
     }
 
-    pub(super) fn uninstall(&self, zap: bool) -> Command {
-        match self {
+    pub(super) fn uninstall(&self, home: &Path) -> io::Result<(Command, Vec<TargetIdentity>)> {
+        let (mut command, files) = match self {
             Self::Brew { prefix, name, cask } => {
-                let mut command = Command::new(prefix.join("bin/brew"));
-                command
-                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                    .env("HOMEBREW_NO_AUTOREMOVE", "1")
-                    .args(["uninstall", if *cask { "--cask" } else { "--formula" }]);
-                if zap {
-                    command.arg("--zap");
+                if !STANDARD_PREFIXES
+                    .iter()
+                    .any(|path| prefix == Path::new(path))
+                {
+                    return Err(io::Error::other(
+                        "표준 경로에 설치된 Homebrew만 자동 제거에 사용할 수 있습니다.",
+                    ));
                 }
-                command.args(["--", name]);
-                command
+                let brew = manager_file(&prefix.join("bin/brew"), prefix, true)?;
+                if brew != prefix.join("bin/brew") && brew != prefix.join("Homebrew/bin/brew") {
+                    return Err(io::Error::other(
+                        "Homebrew 실행 파일 경로를 확인할 수 없습니다.",
+                    ));
+                }
+                let mut command = Command::new(&brew);
+                command.args([
+                    "uninstall",
+                    if *cask { "--cask" } else { "--formula" },
+                    "--",
+                    name,
+                ]);
+                (command, vec![brew])
             }
             Self::Npm { prefix, name } => {
-                let local_npm = prefix.join("bin/npm");
-                let mut command = if local_npm.is_file() {
-                    Command::new(local_npm)
-                } else {
-                    Command::new("npm")
-                };
+                if !standard_node_prefix(prefix, home) && *prefix != home.join(".npm-global") {
+                    return Err(io::Error::other("npm 전역 설치 경로를 확인할 수 없습니다."));
+                }
+                let (node, npm) = std::iter::once(prefix.as_path())
+                    .chain(STANDARD_PREFIXES.iter().map(Path::new))
+                    .find_map(|runtime| npm_runtime(runtime, home).ok())
+                    .ok_or_else(|| {
+                        io::Error::other(
+                            "표준 경로에서 Node.js와 npm 실행 파일을 확인할 수 없습니다.",
+                        )
+                    })?;
+                let mut command = Command::new(&node);
                 command
-                    .args(["--global", "--ignore-scripts", "--offline", "--prefix"])
+                    .arg(&npm)
+                    .args([
+                        "--global",
+                        "--ignore-scripts",
+                        "--offline",
+                        "--userconfig=/dev/null",
+                        "--globalconfig=/private/var/empty/housekeeper-npmrc",
+                        "--prefix",
+                    ])
                     .arg(prefix)
                     .args(["uninstall", "--", name]);
-                if let Some(path) = std::env::var_os("PATH")
-                    && let Ok(path) = std::env::join_paths(
-                        std::iter::once(prefix.join("bin")).chain(std::env::split_paths(&path)),
-                    )
-                {
-                    command.env("PATH", path);
-                }
-                command
+                (command, vec![node, npm])
             }
+        };
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/");
+        if matches!(self, Self::Brew { .. }) {
+            command
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                .env("HOMEBREW_NO_AUTOREMOVE", "1");
         }
+        let identities = files
+            .iter()
+            .map(|file| capture_identity(file).map_err(io::Error::other))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((command, identities))
     }
+}
+
+fn standard_node_prefix(prefix: &Path, home: &Path) -> bool {
+    STANDARD_PREFIXES.iter().any(|base| {
+        let base = Path::new(base);
+        prefix == base
+            || prefix
+                .strip_prefix(base.join("Cellar"))
+                .is_ok_and(|relative| {
+                    let mut parts = relative.iter();
+                    parts
+                        .next()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == "node" || name.starts_with("node@"))
+                        && parts.next().is_some()
+                        && parts.next().is_none()
+                })
+    }) || prefix
+        .strip_prefix(home.join(".nvm/versions/node"))
+        .is_ok_and(|relative| {
+            relative.components().count() == 1
+                && relative
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('v'))
+        })
+}
+
+fn npm_runtime(prefix: &Path, home: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    if !standard_node_prefix(prefix, home) || prefix.canonicalize()? != prefix {
+        return Err(io::Error::other("Node.js 설치 경로를 확인할 수 없습니다."));
+    }
+    let node = manager_file(&prefix.join("bin/node"), prefix, true)?;
+    let npm = manager_file(&prefix.join("bin/npm"), prefix, false)?;
+    let runtime_prefix = node.parent().and_then(Path::parent);
+    if npm != prefix.join("lib/node_modules/npm/bin/npm-cli.js")
+        && !runtime_prefix
+            .is_some_and(|runtime| npm == runtime.join("lib/node_modules/npm/bin/npm-cli.js"))
+    {
+        return Err(io::Error::other("npm 스크립트 경로를 확인할 수 없습니다."));
+    }
+    if !runtime_prefix.is_some_and(|runtime| {
+        standard_node_prefix(runtime, home) && node == runtime.join("bin/node")
+    }) {
+        return Err(io::Error::other(
+            "Node.js 실행 파일 경로를 확인할 수 없습니다.",
+        ));
+    }
+    Ok((node, npm))
+}
+
+fn manager_file(path: &Path, prefix: &Path, executable: bool) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    let metadata = canonical.metadata()?;
+    if !canonical.starts_with(prefix)
+        || !metadata.is_file()
+        || metadata.permissions().mode() & 0o022 != 0
+        || (executable && !is_executable(&metadata))
+    {
+        return Err(io::Error::other(format!(
+            "패키지 관리자 파일을 신뢰할 수 없습니다 {path:?}"
+        )));
+    }
+    Ok(canonical)
 }
 
 pub(super) fn system_path(path: &Path) -> bool {
@@ -267,6 +369,24 @@ pub(super) fn executable(path: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accepts_conventional_node_prefixes() {
+        let home = Path::new("/Users/example");
+        assert!(standard_node_prefix(
+            Path::new("/opt/homebrew/Cellar/node@22/22.1.0"),
+            home
+        ));
+        assert!(standard_node_prefix(
+            &home.join(".nvm/versions/node/v24.0.0"),
+            home
+        ));
+        assert!(!standard_node_prefix(&home.join("Downloads/node"), home));
+        assert!(!standard_node_prefix(
+            &home.join(".nvm/versions/node/v24.0.0/lib"),
+            home
+        ));
+    }
 
     #[test]
     fn recognizes_scoped_npm_commands_only_under_their_global_prefix() {

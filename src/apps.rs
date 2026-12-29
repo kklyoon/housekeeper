@@ -1,6 +1,9 @@
 use crate::cli::AppCommand;
 use crate::config::AppConfig;
-use crate::deleter::{execute_delete_with_identities, validate_targets, verify_target_unchanged};
+use crate::deleter::{
+    execute_delete_with_identities, validate_delete_policy, validate_targets,
+    verify_target_unchanged,
+};
 use crate::model::DeleteMethod;
 use crate::rules::RuleEngine;
 use std::io::{self, Write};
@@ -19,7 +22,7 @@ pub fn run(action: AppCommand, config: AppConfig, dry_run: bool) -> io::Result<(
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("앱 명령은 macOS에서 지원합니다."));
     }
-    let mut rules = RuleEngine::new(
+    let rules = RuleEngine::new(
         config.excludes,
         config.custom_safe_rules,
         config.custom_protected_rules,
@@ -32,14 +35,19 @@ pub fn run(action: AppCommand, config: AppConfig, dry_run: bool) -> io::Result<(
             allow_protected,
             related,
             zap,
+            allow_package_manager,
         } => {
-            rules.canonicalize_home()?;
+            if zap {
+                return Err(io::Error::other(
+                    "검증할 수 없는 --zap 정리는 지원하지 않습니다. 확인한 경로를 --related로 지정하세요.",
+                ));
+            }
             uninstall(
                 &path,
                 &related,
-                zap,
                 apply && !dry_run,
                 allow_protected,
+                allow_package_manager,
                 &rules,
             )
         }
@@ -311,9 +319,9 @@ fn related_paths(library: &Path, id: &str) -> io::Result<Vec<PathBuf>> {
 fn uninstall(
     path: &Path,
     related: &[PathBuf],
-    zap: bool,
     apply: bool,
     allow_protected: bool,
+    allow_package_manager: bool,
     rules: &RuleEngine,
 ) -> io::Result<()> {
     let entry = path
@@ -372,23 +380,37 @@ fn uninstall(
     }
     paths.sort_unstable();
     paths.dedup();
-    if zap && !matches!(owner, Some(Package::Brew { cask: true, .. })) {
-        return Err(io::Error::other(
-            "--zap은 Homebrew cask에만 사용할 수 있습니다.",
-        ));
-    }
-    let mut manager = owner.as_ref().map(|package| package.uninstall(zap));
-    if let Some(command) = &manager {
+    let mut manager = None;
+    let mut package_target = None;
+    if let Some(owner) = &owner {
+        let home = rules
+            .home_dir()
+            .ok_or_else(|| io::Error::other("홈 디렉토리를 확인할 수 없습니다."))?;
+        let root = owner.root();
+        if root.canonicalize()? != root || packages::system_path(&root) {
+            return Err(io::Error::other(
+                "정규화된 패키지 설치 경로를 확인할 수 없습니다.",
+            ));
+        }
+        let mut validation =
+            validate_targets(std::slice::from_ref(&root), rules, allow_protected, None);
+        if let Some(rejection) = validation.rejected.first() {
+            println!(
+                "패키지 설치 경로 차단 {:?} ({})",
+                rejection.path, rejection.reason
+            );
+        }
+        package_target = validation.approved_targets.pop();
+        let (command, identities) = owner.uninstall(home)?;
         println!(
             "패키지 관리자 제거 {:?} {:?}",
             command.get_program(),
             command.get_args()
         );
-    }
-    if zap {
         println!(
-            "Homebrew cask 추가 제거 규칙이 개별 목록에 없는 공유 데이터를 제거할 수 있습니다."
+            "패키지 설치 경로 {root:?}. 패키지 관리자 제거 규칙은 경로 밖의 등록 파일과 링크에도 적용될 수 있습니다."
         );
+        manager = Some((command, identities));
     }
 
     let mut plan = validate_targets(&paths, rules, allow_protected, None);
@@ -404,6 +426,14 @@ fn uninstall(
     }
     if !apply {
         return Ok(());
+    }
+    if manager.is_some() && !allow_package_manager {
+        return Err(io::Error::other(
+            "패키지 관리자를 통한 제거에는 --allow-package-manager가 필요합니다.",
+        ));
+    }
+    if manager.is_some() && package_target.is_none() {
+        return Err(io::Error::other("패키지 설치 경로를 검증할 수 없습니다."));
     }
     // 거부되거나 합쳐진 경로가 있으면 계획 전체를 실행하기 전에 중단한다.
     if plan.approved_targets.len() != paths.len() {
@@ -432,8 +462,15 @@ fn uninstall(
     if !answer.trim().eq_ignore_ascii_case("y") {
         return Ok(());
     }
-    if let Some(command) = manager.as_mut() {
-        for item in std::iter::once(&app_target).chain(&plan.approved_targets) {
+    if let Some((command, manager_files)) = manager.as_mut() {
+        for item in std::iter::once(&app_target)
+            .chain(&plan.approved_targets)
+            .chain(&package_target)
+        {
+            validate_delete_policy(item, rules, allow_protected, None).map_err(io::Error::other)?;
+            verify_target_unchanged(item).map_err(io::Error::other)?;
+        }
+        for item in manager_files {
             verify_target_unchanged(item).map_err(io::Error::other)?;
         }
         if entry.canonicalize()? != target || !command.status()?.success() {

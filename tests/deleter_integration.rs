@@ -1,4 +1,6 @@
-use housekeeper::deleter::{capture_identity, execute_delete, execute_delete_with_identities, validate_targets};
+use housekeeper::deleter::{
+    capture_identity, execute_delete, execute_delete_with_identities, validate_targets,
+};
 use housekeeper::model::DeleteMethod;
 use housekeeper::rules::RuleEngine;
 use std::fs;
@@ -23,7 +25,12 @@ fn rejects_forbidden_and_protected_paths() {
     );
 
     let res = validate_targets(
-        &[PathBuf::from("/"), protected.clone(), safe_dir.clone(), root.to_path_buf()],
+        &[
+            PathBuf::from("/"),
+            protected.clone(),
+            safe_dir.clone(),
+            root.to_path_buf(),
+        ],
         &rules,
         false,
         Some(root),
@@ -68,6 +75,31 @@ fn rejects_ancestor_of_protected_path_and_deduplicates_overlaps() {
     assert!(res.rejected.iter().any(|r| r.path == parent_of_protected));
     // 중복 및 상하위 중첩 경로는 상위 경로 1개만 유지
     assert_eq!(res.approved, vec![cache_root]);
+}
+
+#[test]
+fn validates_protected_descendants_in_directory_plans() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("candidate");
+    fs::create_dir_all(target.join("nested/.git")).unwrap();
+    let rules = RuleEngine::default();
+
+    let plan = validate_targets(std::slice::from_ref(&target), &rules, false, Some(&root));
+    assert!(plan.approved_targets.is_empty());
+    assert_eq!(plan.rejected[0].path, target);
+    assert!(plan.rejected[0].reason.contains(".git"));
+
+    let report = execute_delete_with_identities(
+        &[capture_identity(&target).unwrap()],
+        DeleteMethod::Trash,
+        &rules,
+        false,
+        Some(&root),
+        true,
+    );
+    assert_eq!(report.failed, 1);
+    assert!(target.join("nested/.git").is_dir());
 }
 
 #[test]

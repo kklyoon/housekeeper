@@ -165,7 +165,9 @@ impl DeleteMethod {
 /// MCP 서버 기동 시 고정되는 권한 제한 설정
 #[derive(Debug, Clone, Copy)]
 pub struct McpServerConfig {
-    /// 영구 삭제 도구 실행 허용 여부 (기본 false, 휴지통 이동만 허용)
+    /// 삭제 계획 및 실행 도구 허용 여부 (기본 false)
+    pub allow_delete: bool,
+    /// 영구 삭제 실행 허용 여부 (기본 false)
     pub allow_permanent: bool,
     /// Protected 등급 경로 삭제 계획 허용 여부 (기본 false)
     pub allow_protected: bool,
@@ -191,6 +193,8 @@ pub struct DeletePlan {
     pub approved_targets: Vec<TargetIdentity>,
     /// 바인딩된 삭제 방식 (실행 시 변경 불가)
     pub method: DeleteMethod,
+    /// 계획 발급 시 승인한 보호 경로 허용 여부
+    pub allow_protected: bool,
     /// 예상 확보 용량 합계(바이트)
     pub estimated_bytes: u64,
     /// 만료 시각(Unix Epoch 초, 발급 후 300초)

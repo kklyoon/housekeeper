@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 삭제 계획 유효 기간 (300초 = 5분)
 pub const PLAN_TTL_SECS: i64 = 300;
+const MAX_ACTIVE_PLANS: usize = 32;
 
 /// 세션 한정 메모리 내 1회용 DeletePlan 저장소
 #[derive(Default)]
@@ -30,9 +31,15 @@ impl PlanStore {
         &mut self,
         approved_targets: Vec<TargetIdentity>,
         method: DeleteMethod,
+        allow_protected: bool,
         estimated_bytes: u64,
     ) -> io::Result<DeletePlan> {
         self.prune_expired(Instant::now());
+        if self.plans.len() >= MAX_ACTIVE_PLANS {
+            return Err(io::Error::other(
+                "세션의 활성 삭제 계획 한도(32개)에 도달했습니다.",
+            ));
+        }
         let (plan_id, slot) = loop {
             let plan_id = random_plan_id()?;
             if let Entry::Vacant(slot) = self.plans.entry(plan_id.clone()) {
@@ -43,6 +50,7 @@ impl PlanStore {
             plan_id,
             approved_targets,
             method,
+            allow_protected,
             estimated_bytes,
             expires_at_epoch_secs: Self::now_secs() + PLAN_TTL_SECS,
         };
@@ -85,15 +93,20 @@ mod tests {
     fn rejects_expired_plan_without_consuming_another_plan() {
         let mut store = PlanStore::new();
         let expired = store
-            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .create_plan(Vec::new(), DeleteMethod::Trash, false, 0)
             .unwrap();
         let active = store
-            .create_plan(Vec::new(), DeleteMethod::Permanent, 0)
+            .create_plan(Vec::new(), DeleteMethod::Permanent, true, 0)
             .unwrap();
         store.plans.get_mut(&expired.plan_id).unwrap().1 = Instant::now();
 
         assert!(store.take_valid_plan(&expired.plan_id).is_err());
-        assert!(store.take_valid_plan(&active.plan_id).is_ok());
+        assert!(
+            store
+                .take_valid_plan(&active.plan_id)
+                .unwrap()
+                .allow_protected
+        );
         assert!(store.take_valid_plan(&active.plan_id).is_err());
     }
 
@@ -101,10 +114,10 @@ mod tests {
     fn generates_distinct_128_bit_plan_ids() {
         let mut store = PlanStore::new();
         let first = store
-            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .create_plan(Vec::new(), DeleteMethod::Trash, false, 0)
             .unwrap();
         let second = store
-            .create_plan(Vec::new(), DeleteMethod::Trash, 0)
+            .create_plan(Vec::new(), DeleteMethod::Trash, false, 0)
             .unwrap();
         let hex = first.plan_id.strip_prefix("plan-").unwrap();
 

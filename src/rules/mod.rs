@@ -41,7 +41,7 @@ impl RuleEngine {
         custom_safe_patterns: Vec<String>,
         custom_protected_patterns: Vec<String>,
     ) -> Self {
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = std::env::home_dir().and_then(|path| std::fs::canonicalize(path).ok());
         let expand_and_canon = |patterns: Vec<String>| -> Vec<String> {
             let mut out = Vec::with_capacity(patterns.len());
             for p in patterns {
@@ -69,15 +69,6 @@ impl RuleEngine {
     /// 현재 홈 디렉토리 반환
     pub fn home_dir(&self) -> Option<&Path> {
         self.home_dir.as_deref()
-    }
-
-    pub(crate) fn canonicalize_home(&mut self) -> std::io::Result<()> {
-        self.home_dir = self
-            .home_dir
-            .as_deref()
-            .map(std::fs::canonicalize)
-            .transpose()?;
-        Ok(())
     }
 
     /// 활성 규칙 요약 반환 (housekeeper://rules 용)
@@ -305,19 +296,22 @@ impl RuleEngine {
             return (RiskLevel::Protected, Some(reason));
         }
 
-        // 8. 알려진 프로젝트 빌드/의존성 산출물은 ~/Documents/workspace 하위에서도 Safe로 분류
-        // (단, 위의 모든 보호 규칙이 우선하며 node_modules는 락파일 존재 시에만 Safe)
-        if let Some(reason) = match_safe_project_artifact(path, &file_name) {
+        // 보호된 사용자 데이터에서는 ~/Documents/workspace에만 산출물 예외를 적용한다.
+        let relative = self.relative_to_home(path);
+        let user_data = relative.and_then(|path| {
+            defaults::USER_DATA_PROTECTED_HOME_PREFIXES
+                .iter()
+                .find(|(prefix, _)| path.starts_with(prefix))
+        });
+        if (user_data.is_none()
+            || relative.is_some_and(|path| path.starts_with("Documents/workspace")))
+            && let Some(reason) = match_safe_project_artifact(path, &file_name)
+        {
             return (RiskLevel::Safe, Some(reason));
         }
 
-        // 9. 일반 사용자 데이터 보호 홈 접두사 (~/Documents, ~/Desktop 등)
-        if let Some(rel) = self.relative_to_home(path) {
-            for (prefix, reason) in defaults::USER_DATA_PROTECTED_HOME_PREFIXES {
-                if rel == Path::new(prefix) || rel.starts_with(prefix) {
-                    return (RiskLevel::Protected, Some((*reason).to_string()));
-                }
-            }
+        if let Some((_, reason)) = user_data {
+            return (RiskLevel::Protected, Some((*reason).to_string()));
         }
 
         // 10. 사용자 정의 Safe 규칙
@@ -566,11 +560,17 @@ mod tests {
                 RiskLevel::Protected
             );
             assert_eq!(
+                engine.classify(&home.join("Desktop/.next")).0,
+                RiskLevel::Protected
+            );
+            assert_eq!(
                 engine.classify(&home.join("Library")).0,
                 RiskLevel::Protected
             );
             assert_eq!(
-                engine.classify(&home.join("Library/Keychains/node_modules")).0,
+                engine
+                    .classify(&home.join("Library/Keychains/node_modules"))
+                    .0,
                 RiskLevel::Protected
             );
             // Xcode/Archives는 배포 기록 보호를 위해 Caution으로 분류

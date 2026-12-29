@@ -72,12 +72,16 @@ pub enum Command {
     /// stdio JSON-RPC 2.0 기반 MCP 서버 기동
     #[cfg(feature = "mcp")]
     Mcp {
-        /// 영구 삭제 요청 허용 (기본 비활성화, 휴지통 이동만 허용)
+        /// 삭제 도구 활성화 (기본은 읽기 전용)
         #[arg(long)]
+        allow_delete: bool,
+
+        /// 영구 삭제 요청 허용
+        #[arg(long, requires = "allow_delete")]
         allow_permanent: bool,
 
         /// Protected(LOCK) 등급 경로 삭제 계획 허용 (기본 비활성화)
-        #[arg(long)]
+        #[arg(long, requires = "allow_delete")]
         allow_protected: bool,
     },
 }
@@ -102,12 +106,16 @@ pub enum AppCommand {
         #[arg(long)]
         allow_protected: bool,
 
+        /// 설치된 패키지의 범위 전체를 Homebrew 또는 npm으로 제거하도록 허용
+        #[arg(long)]
+        allow_package_manager: bool,
+
         /// 함께 휴지통으로 옮길 추가 파일 또는 디렉토리 (반복 가능)
         #[arg(long = "related")]
         related: Vec<PathBuf>,
 
-        /// Homebrew cask의 추가 제거 규칙도 실행 (공유 데이터 포함 가능)
-        #[arg(long)]
+        /// 기존 옵션 안내용. 추가 파일 정리에는 --related를 사용하세요.
+        #[arg(long, hide = true)]
         zap: bool,
     },
 }

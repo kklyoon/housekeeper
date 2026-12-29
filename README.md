@@ -90,9 +90,9 @@ housekeeper apps uninstall "$HOME/.local/bin/example" --related "$HOME/.config/e
 
 인자 없는 `housekeeper`와 `apps unused`는 `/Applications`, `~/Applications`, Homebrew cask 앱을 검색한다. CLI는 현재 `PATH`의 비시스템 디렉토리, `~/.local/bin` 같은 일반 설치 경로, Homebrew formula 및 nvm 버전별 실행 경로를 검사한다. 실행 파일, 앱 번들, 번들 ID에 해당하는 사용자 데이터, Homebrew·npm 패키지에 속한 일반 파일 중 가장 최근 접근 시각(`atime`)을 기준으로 기본 90일 이상 지난 항목을 표시한다. 결과의 세 번째 열은 제거에 사용할 경로이고, `기준 파일` 열은 가장 최근에 접근한 파일이다. 검색 자체가 읽는 `Info.plist`와 `package.json`은 기준 파일에서 제외한다. 디렉토리 스캔은 `housekeeper .` 또는 `housekeeper <경로>`로 실행한다.
 
-`apps uninstall`에 목록의 경로를 넘기면 제거 방식과 관련 파일을 미리 보여 준다. 소속을 확인한 Homebrew·npm 패키지는 해당 관리자의 제거 명령을 호출한다. 일반 앱과 CLI 실행 파일, 번들 ID로 찾은 현재 사용자의 앱 데이터 및 `--related`로 지정한 경로는 휴지통으로 옮긴다. `--related`는 반복 지정할 수 있다. `--apply`를 지정하고 `y`를 입력해야 변경이 시작되며, 보호 경로에는 `--allow-protected`가 필요하다.
+`apps uninstall`에 목록의 경로를 넘기면 제거 방식과 관련 파일을 미리 보여 준다. `--apply`를 지정하고 `y`를 입력하면 일반 앱과 CLI 실행 파일, 번들 ID로 찾은 앱 데이터 및 반복 지정한 `--related` 경로를 휴지통으로 옮긴다. 보호 경로에는 `--allow-protected`가 필요하다.
 
-Homebrew cask에 `--zap`을 추가하면 cask에 정의된 추가 제거 규칙도 실행한다. 이 규칙은 Housekeeper가 미리 열거한 경로 외에 다른 앱과 공유하는 데이터까지 제거할 수 있다.
+Homebrew·npm 패키지를 실제로 제거하려면 `--apply --allow-package-manager`를 사용한다. 패키지 관리자는 선택한 패키지의 설치 범위 전체를 제거하며 Housekeeper가 각 파일을 개별 열거하지는 않는다. cask의 추가 데이터는 `--related`로 직접 지정한다. 기존 `--zap`은 공유 데이터가 제거될 수 있어 차단된다.
 
 설치 기록이 없는 도구의 추가 파일은 `--related`로 지정한다. 소속을 확인할 수 없는 심볼릭 링크는 자동 제거 대상에서 제외한다. `PATH` 밖에 직접 설치한 CLI와 표준 위치 밖의 일반 앱은 경로를 직접 지정할 수 있다. 백업이나 검사도 접근 시각을 갱신할 수 있으며, `noatime` 볼륨에서는 접근 시각이 갱신되지 않는다.
 
@@ -183,7 +183,7 @@ Homebrew cask에 `--zap`을 추가하면 cask에 정의된 추가 제거 규칙�
 
 - `~/Documents/workspace` 하위에 프로젝트가 있더라도 일반 문서, `.git`/`.ssh`, `.photoslibrary`는 `LOCK`으로 유지되며, 락파일이 확인된 `node_modules`나 `Cargo.toml` 기반 `target`(하위 디렉토리 포함)은 `SAFE`로 분류된다. 단, `~/Library/Keychains`, `~/Library/Application Support` 등 민감 보호 경로는 항상 프로젝트 산출물 규칙보다 우선한다.
 - `/`, `/Users`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, `/dev`, `/Library`, `/Applications`, `$HOME` 및 현재 스캔 루트 자체는 어떤 옵션으로도 삭제할 수 없다.
-- 휴지통 이동 실패 시 영구 삭제로 자동 전환하지 않으며, MCP `plan_delete` -> `execute_delete` 사이에는 `(st_dev, st_ino)` 동일성과 심볼릭 링크 교체 여부를 재검증해 불일치 시 거부한다.
+- 폴더 삭제 전 보호된 하위 경로를 검사한다. TUI와 MCP는 확인한 `(st_dev, st_ino)`를 실행 직전에 재검증한다. 휴지통 이동 실패 시 원본을 유지한다.
 
 ## CLI 옵션 레퍼런스 및 레시피
 
@@ -203,7 +203,7 @@ Homebrew cask에 `--zap`을 추가하면 cask에 정의된 추가 제거 규칙�
 | `--allow-protected` | 꺼짐 | `LOCK` 보호 경로의 선택 잠금 해제 (절대 금지 경로는 계속 차단) |
 | `--dry-run` | 꺼짐 | 삭제 확인 시 실제 삭제하지 않고 예정 내역만 보고 |
 | `--binary-units` | 꺼짐 | 용량을 Binary 단위(1024 기준, `KiB`/`MiB`/`GiB`)로 표시 |
-| `mcp` (서브커맨드) | 없음 | stdio JSON-RPC 2.0 MCP 서버 기동 (`--allow-permanent`, `--allow-protected` 옵션 지원) |
+| `mcp` (서브커맨드) | 읽기 전용 | stdio JSON-RPC 2.0 MCP 서버 기동 (`--allow-delete`로 삭제 도구 활성화) |
 | `-h`, `--help` | 해당 없음 | 도움말 출력 |
 | `-V`, `--version` | 해당 없음 | 버전 출력 |
 
@@ -241,7 +241,7 @@ housekeeper ~/Library/Caches --dry-run
 }
 ```
 
-기본 설정에서는 휴지통 이동(`trash`)만 허용되며 `LOCK` 보호 경로 삭제는 차단된다. 영구 삭제나 보호 경로 해제가 반드시 필요한 경우에만 호스트 설정의 `args`에 `--allow-permanent` 또는 `--allow-protected`를 명시적으로 추가한다.
+기본 설정은 읽기 전용이다. 실제 사용자의 확인을 요구하도록 구성한 호스트에서 휴지통 이동이 필요하면 `args`를 `["mcp", "--allow-delete"]`로 변경한다. 영구 삭제 또는 `LOCK` 보호 해제는 각각 `--allow-permanent` 또는 `--allow-protected`를 추가해야 한다. 보호 경로는 계획에도 `allow_protected: true`를 명시해야 한다. 삭제 계획은 요청당 경로 64개, 세션당 동시 활성 계획 32개로 제한된다.
 
 ### 제공 도구 (Tools) 및 리소스 (Resources)
 
@@ -249,8 +249,8 @@ housekeeper ~/Library/Caches --dry-run
 | :--- | :--- | :--- | :--- |
 | `scan_leaf_dirs` | Tool (읽기 전용) | `path` (필수), `mode`, `min_size`, `top_n` (1~500, 기본 50), `risk_filter`, `exclude` | 스캔 통계와 위험도가 분류된 리프 디렉토리 목록 반환 |
 | `inspect_dir` | Tool (읽기 전용) | `path` (필수), `top_files` (1~50, 기본 10) | 정규화 경로, 위험도, 규칙 사유, 내부 상위 대용량 항목 반환 |
-| `plan_delete` | Tool (읽기 전용) | `paths` (필수), `method` (`"trash"`\|`"permanent"`), `allow_protected` | `realpath` 검증, 승인/거부 목록 분류, 예상 확보 용량 계산, 1회용 `plan_id`(TTL 300초) 발급 |
-| `execute_delete` | Tool (파괴적 작업) | `plan_id` (필수), `confirm` (`true` 필수) | `plan_id`를 1회 소진하여 삭제 실행, 항목별 결과 및 `statvfs` 여유 공간 변화 반환 |
+| `plan_delete` | Tool (`--allow-delete` 필요) | `paths` (필수), `method` (`"trash"`\|`"permanent"`), `allow_protected` | `realpath` 검증, 승인/거부 목록 분류, 예상 확보 용량 계산, 1회용 `plan_id`(TTL 300초) 발급 |
+| `execute_delete` | Tool (`--allow-delete` 필요) | `plan_id` (필수), `confirm` (`true` 필수) | `plan_id`를 1회 소진하여 삭제 실행, 항목별 결과 및 `statvfs` 여유 공간 변화 반환 |
 | `housekeeper://rules` | Resource (읽기 전용) | 없음 | 현재 활성화된 위험도 및 Smart Unit 경계 규칙(JSON) 조회 |
 
 ### 2단계 안전 삭제 흐름

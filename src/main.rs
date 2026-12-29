@@ -35,11 +35,13 @@ fn main() -> ExitCode {
     // MCP 서브커맨드 진입 (stdio JSON-RPC 2.0)
     #[cfg(feature = "mcp")]
     if let Some(Command::Mcp {
+        allow_delete,
         allow_permanent,
         allow_protected,
     }) = cli.command
     {
         let server_cfg = McpServerConfig {
+            allow_delete,
             allow_permanent,
             allow_protected,
         };

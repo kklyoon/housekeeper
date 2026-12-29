@@ -5,13 +5,16 @@ pub mod protocol;
 use crate::config::AppConfig;
 use crate::model::McpServerConfig;
 use plan_store::PlanStore;
-use protocol::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE, JsonRpcRequest, JsonRpcResponse};
+use protocol::{
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE, JsonRpcRequest, JsonRpcResponse,
+};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// 지원하는 MCP 프로토콜 버전
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_VERSION: &str = "2024-11-05";
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// 동기 stdio JSON-RPC 2.0 MCP 서버 루프 실행
 /// stdout은 JSON-RPC 프레임 전용이며 모든 진단은 stderr로만 출력
@@ -21,24 +24,33 @@ pub fn run_stdio_server(server_cfg: McpServerConfig, app_cfg: AppConfig) -> io::
     let mut reader = stdin.lock();
     let mut writer = io::BufWriter::new(stdout.lock());
     let mut plan_store = PlanStore::new();
-    let mut line = String::new();
+    let mut frame = Vec::new();
 
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
+        frame.clear();
+        let bytes = reader
+            .by_ref()
+            .take(MAX_FRAME_BYTES as u64 + 1)
+            .read_until(b'\n', &mut frame)?;
         if bytes == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if bytes > MAX_FRAME_BYTES {
+            let resp =
+                JsonRpcResponse::err(Value::Null, ERR_PARSE, "MCP 프레임이 1 MiB를 초과합니다.");
+            write_response(&mut writer, &resp)?;
+            break;
+        }
+        if frame.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
 
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let req: JsonRpcRequest = match serde_json::from_slice(&frame) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("housekeeper-mcp: JSON 파싱 오류: {err}");
-                let resp = JsonRpcResponse::err(Value::Null, ERR_PARSE, format!("Parse error: {err}"));
+                let resp =
+                    JsonRpcResponse::err(Value::Null, ERR_PARSE, format!("Parse error: {err}"));
                 write_response(&mut writer, &resp)?;
                 continue;
             }
@@ -49,7 +61,14 @@ pub fn run_stdio_server(server_cfg: McpServerConfig, app_cfg: AppConfig) -> io::
             continue;
         };
 
-        let resp = dispatch_request(id, &req.method, req.params, server_cfg, &app_cfg, &mut plan_store);
+        let resp = dispatch_request(
+            id,
+            &req.method,
+            req.params,
+            server_cfg,
+            &app_cfg,
+            &mut plan_store,
+        );
         write_response(&mut writer, &resp)?;
     }
 
@@ -92,7 +111,9 @@ fn dispatch_request(
             )
         }
         "ping" => JsonRpcResponse::ok(id, json!({})),
-        "tools/list" => JsonRpcResponse::ok(id, handlers::tools_list_value()),
+        "tools/list" => {
+            JsonRpcResponse::ok(id, handlers::tools_list_value(server_cfg.allow_delete))
+        }
         "tools/call" => {
             let Some(p) = params else {
                 return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "params가 필요합니다.");

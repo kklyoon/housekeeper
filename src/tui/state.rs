@@ -1,9 +1,11 @@
+use crate::deleter::{ValidationResult, validate_targets};
 use crate::model::{
     DeleteMethod, DeleteReport, InspectedEntry, LeafEntry, LeafMode, RiskLevel, ScanProgress,
     format_size,
 };
+use crate::rules::RuleEngine;
 use ratatui::widgets::TableState;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,6 +38,11 @@ pub enum InputMode {
     ConfirmDelete(DeleteMethod),
 }
 
+pub(super) struct DeletePreview {
+    pub(super) validation: ValidationResult,
+    pub(super) sizes: HashMap<PathBuf, u64>,
+}
+
 /// TUI 전체 화면 상태
 pub struct TuiState {
     pub root_path: PathBuf,
@@ -62,6 +69,7 @@ pub struct TuiState {
     pub risk_filter: RiskFilter,
     pub search_query: String,
     pub input_mode: InputMode,
+    pub(super) delete_preview: Option<DeletePreview>,
 
     pub show_inspector: bool,
     pub inspector_target: Option<PathBuf>,
@@ -105,6 +113,7 @@ impl TuiState {
             risk_filter: RiskFilter::All,
             search_query: String::new(),
             input_mode: InputMode::Normal,
+            delete_preview: None,
             show_inspector: false,
             inspector_target: None,
             inspector_entries: Vec::new(),
@@ -195,12 +204,34 @@ impl TuiState {
         (count, total)
     }
 
-    /// 선택된 항목 목록 반환 (확인 모달 표시 및 삭제 실행용)
+    /// 선택된 항목 목록 반환
     pub fn selected_entries(&self) -> Vec<&LeafEntry> {
         self.all_entries
             .iter()
             .filter(|e| self.selected_paths.contains(&e.path))
             .collect()
+    }
+
+    pub(super) fn prepare_delete(&mut self, method: DeleteMethod, rules: &RuleEngine) {
+        if self.is_deleting {
+            self.status_message = Some("이전 삭제 작업이 진행 중입니다.".to_string());
+            return;
+        }
+        let entries = self.selected_entries();
+        if entries.is_empty() {
+            self.status_message = Some("먼저 Space 키로 삭제할 항목을 선택하세요.".to_string());
+            return;
+        }
+
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let validation =
+            validate_targets(&paths, rules, self.allow_protected, Some(&self.root_path));
+        let sizes = entries
+            .into_iter()
+            .map(|entry| (entry.path.clone(), entry.allocated_bytes))
+            .collect();
+        self.delete_preview = Some(DeletePreview { validation, sizes });
+        self.input_mode = InputMode::ConfirmDelete(method);
     }
 
     /// 커서 이동
@@ -310,5 +341,63 @@ impl TuiState {
             return format!("~/{}", rel.display());
         }
         path.display().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deleter::capture_identity;
+    use std::fs;
+
+    #[test]
+    fn delete_preview_keeps_the_reviewed_identity_after_scan_results_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("selected");
+        fs::create_dir(&target).unwrap();
+        let mut state = TuiState::new(
+            root,
+            LeafMode::Smart,
+            0,
+            false,
+            DeleteMethod::Trash,
+            false,
+            true,
+        );
+        state.all_entries.push(LeafEntry {
+            path: target.clone(),
+            allocated_bytes: 64,
+            logical_bytes: 64,
+            file_count: 0,
+            dataless_count: 0,
+            modified_epoch_secs: 0,
+            risk_level: RiskLevel::Caution,
+            rule_reason: None,
+        });
+        state.selected_paths.insert(target.clone());
+        state.prepare_delete(DeleteMethod::Trash, &RuleEngine::default());
+
+        state.apply_progress(ScanProgress {
+            visited_dirs: 1,
+            visited_files: 0,
+            skipped_dirs: 0,
+            elapsed: Duration::ZERO,
+            top_entries: Vec::new(),
+            backend: "test",
+            is_finished: true,
+        });
+
+        assert_eq!(
+            state.input_mode,
+            InputMode::ConfirmDelete(DeleteMethod::Trash)
+        );
+        assert!(state.selected_entries().is_empty());
+        let preview = state.delete_preview.unwrap();
+        assert_eq!(
+            preview.validation.approved_targets,
+            [capture_identity(&target).unwrap()]
+        );
+        assert_eq!(preview.sizes.get(&target), Some(&64));
     }
 }

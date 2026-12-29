@@ -418,17 +418,20 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
 }
 
 /// 삭제 확인 오버레이 모달
-fn render_confirm_modal(
-    frame: &mut Frame,
-    area: Rect,
-    state: &TuiState,
-    method: DeleteMethod,
-) {
+fn render_confirm_modal(frame: &mut Frame, area: Rect, state: &TuiState, method: DeleteMethod) {
+    let Some(preview) = &state.delete_preview else {
+        return;
+    };
     let modal_area = centered_rect(76, 60, area);
     frame.render_widget(Clear, modal_area);
 
-    let targets = state.selected_entries();
-    let (_, total_bytes) = state.selection_summary();
+    let targets = &preview.validation.approved_targets;
+    let rejected = &preview.validation.rejected;
+    let total_bytes = targets
+        .iter()
+        .filter_map(|target| preview.sizes.get(&target.path))
+        .copied()
+        .fold(0u64, u64::saturating_add);
     let (title, method_desc, accent) = match method {
         DeleteMethod::Trash => (
             " 삭제 확인 (휴지통 이동) ",
@@ -446,27 +449,40 @@ fn render_confirm_modal(
         Line::from(vec![
             Span::styled("대상 개수: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(format!(
-                "{}개    예상 확보 용량: {}",
+                "{}개 / 차단 {}개    예상 확보 용량: {}",
                 targets.len(),
+                rejected.len(),
                 format_size(total_bytes, state.binary_units)
             )),
         ]),
         Line::from(Span::styled(
-            format!("방식: {method_desc}{}", if state.dry_run { " [dry-run]" } else { "" }),
+            format!(
+                "방식: {method_desc}{}",
+                if state.dry_run { " [dry-run]" } else { "" }
+            ),
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
     ];
 
-    for entry in targets.iter().take(12) {
-        lines.push(Line::from(format!(
-            " - {:>10}  {}",
-            format_size(entry.allocated_bytes, state.binary_units),
-            state.display_path(&entry.path)
-        )));
-    }
-    if targets.len() > 12 {
-        lines.push(Line::from(format!(" ... 외 {}건", targets.len() - 12)));
+    let paths = targets
+        .iter()
+        .map(|target| {
+            let size = preview.sizes.get(&target.path).map_or_else(
+                || "미확인".to_string(),
+                |bytes| format_size(*bytes, state.binary_units),
+            );
+            Line::from(format!(" - {size:>10}  {:?}", target.path))
+        })
+        .chain(
+            rejected
+                .iter()
+                .map(|item| Line::from(format!(" - [차단] {:?} ({:?})", item.path, item.reason))),
+        );
+    lines.extend(paths.take(12));
+    let hidden = (targets.len() + rejected.len()).saturating_sub(12);
+    if hidden > 0 {
+        lines.push(Line::from(format!(" ... 외 {hidden}건")));
     }
 
     lines.push(Line::from(""));
@@ -485,7 +501,9 @@ fn render_confirm_modal(
         .border_style(Style::default().fg(accent))
         .title(title);
     frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
         modal_area,
     );
 }
