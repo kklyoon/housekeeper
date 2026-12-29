@@ -78,6 +78,24 @@ housekeeper ~/Documents/workspace --mode smart --dry-run
 housekeeper ~ --mode strict --plain --min-size 0 | head -20
 ```
 
+## 오래 사용하지 않은 앱과 CLI 도구 찾기 및 제거
+
+```bash
+housekeeper                              # 기본 90일
+housekeeper apps unused --days 180
+housekeeper apps uninstall '/Applications/Example.app' --allow-protected
+housekeeper apps uninstall '/Applications/Example.app' --allow-protected --apply
+housekeeper apps uninstall "$HOME/.local/bin/example" --related "$HOME/.config/example" --allow-protected --apply
+```
+
+인자 없는 `housekeeper`와 `apps unused`는 `/Applications`, `~/Applications`, Homebrew cask 앱을 검색한다. CLI는 현재 `PATH`의 비시스템 디렉토리, `~/.local/bin` 같은 일반 설치 경로, Homebrew formula 및 nvm 버전별 실행 경로를 검사한다. 실행 파일, 앱 번들, 번들 ID에 해당하는 사용자 데이터, Homebrew·npm 패키지에 속한 일반 파일 중 가장 최근 접근 시각(`atime`)을 기준으로 기본 90일 이상 지난 항목을 표시한다. 결과의 세 번째 열은 제거에 사용할 경로이고, `기준 파일` 열은 가장 최근에 접근한 파일이다. 검색 자체가 읽는 `Info.plist`와 `package.json`은 기준 파일에서 제외한다. 디렉토리 스캔은 `housekeeper .` 또는 `housekeeper <경로>`로 실행한다.
+
+`apps uninstall`에 목록의 경로를 넘기면 제거 방식과 관련 파일을 미리 보여 준다. 소속을 확인한 Homebrew·npm 패키지는 해당 관리자의 제거 명령을 호출한다. 일반 앱과 CLI 실행 파일, 번들 ID로 찾은 현재 사용자의 앱 데이터 및 `--related`로 지정한 경로는 휴지통으로 옮긴다. `--related`는 반복 지정할 수 있다. `--apply`를 지정하고 `y`를 입력해야 변경이 시작되며, 보호 경로에는 `--allow-protected`가 필요하다.
+
+Homebrew cask에 `--zap`을 추가하면 cask에 정의된 추가 제거 규칙도 실행한다. 이 규칙은 Housekeeper가 미리 열거한 경로 외에 다른 앱과 공유하는 데이터까지 제거할 수 있다.
+
+설치 기록이 없는 도구의 추가 파일은 `--related`로 지정한다. 소속을 확인할 수 없는 심볼릭 링크는 자동 제거 대상에서 제외한다. `PATH` 밖에 직접 설치한 CLI와 표준 위치 밖의 일반 앱은 경로를 직접 지정할 수 있다. 백업이나 검사도 접근 시각을 갱신할 수 있으며, `noatime` 볼륨에서는 접근 시각이 갱신되지 않는다.
+
 ## 인터랙티브 TUI 사용 방법
 
 `stdout`이 터미널(TTY)이고 `--plain`/`--json` 옵션을 지정하지 않으면 자동으로 TUI 화면이 열린다.
