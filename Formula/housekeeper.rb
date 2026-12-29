@@ -2,14 +2,14 @@ class Housekeeper < Formula
   # 저장소 설명 및 홈페이지
   desc "Ultra-fast macOS leaf directory disk scanner, TUI cleaner, and MCP server"
   homepage "https://github.com/kklyoon/housekeeper"
-  version "0.1.1"
+  version "0.1.2"
   license "MIT"
 
   # Apple Silicon(arm64) macOS 릴리즈 바이너리 전용 설정
   on_macos do
     on_arm do
       url "https://github.com/kklyoon/housekeeper/releases/download/v#{version}/housekeeper-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "595776533fc2fa1f5ca50ed0b4ef132b537a136841c615b0625004893069129a"
+      sha256 "68d5f5355ceaa4b27604931ebd0e00f3faf0dab2bdeb719cc8e44196c605dd62"
     end
   end
 
