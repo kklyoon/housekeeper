@@ -2,11 +2,13 @@ use crate::model::{LeafMode, parse_size};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+pub const DEFAULT_UNUSED_DAYS: u32 = 90;
+
 /// macOS 대용량 리프 디렉토리 초고속 탐색 및 안전 삭제 도구
 #[derive(Debug, Parser)]
 #[command(name = "housekeeper", version, about)]
 pub struct Cli {
-    /// 실행할 서브커맨드 (생략 시 스캔 및 TUI/출력 모드 실행)
+    /// 실행할 서브커맨드 (인자 없이 실행하면 미사용 앱과 CLI 검색)
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -62,6 +64,11 @@ pub struct Cli {
 /// 서브커맨드 정의
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// macOS 앱 검색 및 제거
+    Apps {
+        #[command(subcommand)]
+        action: AppCommand,
+    },
     /// stdio JSON-RPC 2.0 기반 MCP 서버 기동
     #[cfg(feature = "mcp")]
     Mcp {
@@ -72,5 +79,35 @@ pub enum Command {
         /// Protected(LOCK) 등급 경로 삭제 계획 허용 (기본 비활성화)
         #[arg(long)]
         allow_protected: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AppCommand {
+    /// 오랫동안 접근하지 않은 앱과 CLI 도구 검색
+    Unused {
+        /// 소속 파일의 마지막 접근 이후 최소 경과 일수
+        #[arg(long, default_value_t = DEFAULT_UNUSED_DAYS, value_parser = clap::value_parser!(u32).range(1..=36500))]
+        days: u32,
+    },
+    /// 앱 또는 CLI 도구와 관련 파일 제거
+    Uninstall {
+        path: PathBuf,
+
+        /// 목록 확인 후 휴지통 이동 (기본은 목록만 표시)
+        #[arg(long)]
+        apply: bool,
+
+        /// 보호된 앱 및 앱 데이터 경로 허용
+        #[arg(long)]
+        allow_protected: bool,
+
+        /// 함께 휴지통으로 옮길 추가 파일 또는 디렉토리 (반복 가능)
+        #[arg(long = "related")]
+        related: Vec<PathBuf>,
+
+        /// Homebrew cask의 추가 제거 규칙도 실행 (공유 데이터 포함 가능)
+        #[arg(long)]
+        zap: bool,
     },
 }

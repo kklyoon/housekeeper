@@ -71,6 +71,15 @@ impl RuleEngine {
         self.home_dir.as_deref()
     }
 
+    pub(crate) fn canonicalize_home(&mut self) -> std::io::Result<()> {
+        self.home_dir = self
+            .home_dir
+            .as_deref()
+            .map(std::fs::canonicalize)
+            .transpose()?;
+        Ok(())
+    }
+
     /// 활성 규칙 요약 반환 (housekeeper://rules 용)
     pub fn summary(&self) -> RulesSummary {
         RulesSummary {

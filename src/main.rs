@@ -1,7 +1,5 @@
 use clap::Parser;
-use housekeeper::cli::Cli;
-#[cfg(feature = "mcp")]
-use housekeeper::cli::Command;
+use housekeeper::cli::{AppCommand, Cli, Command, DEFAULT_UNUSED_DAYS};
 use housekeeper::config::AppConfig;
 #[cfg(feature = "mcp")]
 use housekeeper::model::McpServerConfig;
@@ -14,8 +12,25 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cfg!(target_os = "macos") && std::env::args_os().len() == 1 {
+        cli.command = Some(Command::Apps {
+            action: AppCommand::Unused {
+                days: DEFAULT_UNUSED_DAYS,
+            },
+        });
+    }
     let app_cfg = AppConfig::load();
+
+    if let Some(Command::Apps { action }) = cli.command {
+        return match housekeeper::apps::run(action, app_cfg, cli.dry_run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("housekeeper apps: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     // MCP 서브커맨드 진입 (stdio JSON-RPC 2.0)
     #[cfg(feature = "mcp")]
